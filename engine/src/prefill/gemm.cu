@@ -1,6 +1,7 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
+#include "strata/kernels/dense_i8_tc.hpp"   // A1: the opt-in INT8 Tensor Core prompt GEMM (dense_i8_tc_prefill)
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
@@ -1674,6 +1675,19 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         side_cur_ ^= 1;
         return;
     }
+#if !defined(__HIPCC__)
+    // A1 (opt-in, STRATA_PREFILL_DENSE_I8_TC=1): the prompt INT8 Tensor Core GEMM reads the quantized GGUF blocks
+    // directly, instead of dequantizing the weight to FP16 and calling cuBLAS.  It quantizes the activations to q8_1
+    // into the dequant scratch, so its output rounds differently from the FP16 path (the same reason STRATA_MMQ_KQ is
+    // opt-in), and it needs T * (K / 32) * sizeof(block_q8_1) bytes of that scratch.  dense_i8_tc_prefill says false for a
+    // type, a shape alignment or a scratch requirement it does not cover (the wide K = 10240 dense rows need ~94 MB at
+    // T = 8192, more than this scratch), and the FP16 path below runs.
+    if (beta == 0.0f && strata::kernels::dense_i8_tc_prefill_enabled() && strata::kernels::dense_i8_tc_type_ok(ggml_type) &&
+        strata::kernels::dense_i8_tc_prefill(X, ggml_type, W_blocks, Y, T, N, K, ldy, beta, scratch_,
+                                             (size_t) scratch_elems_ * 2, stream_)) {
+        return;
+    }
+#endif
     strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
     f16(X, scratch_, Y, T, N, K, ldy, beta);
 }

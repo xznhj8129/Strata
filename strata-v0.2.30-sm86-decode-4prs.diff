@@ -1,0 +1,3083 @@
+diff --git a/docs/MMVQ_IL_TABLE.md b/docs/MMVQ_IL_TABLE.md
+index f267e0ae0..8ba9a0bd4 100644
+--- a/docs/MMVQ_IL_TABLE.md
++++ b/docs/MMVQ_IL_TABLE.md
+@@ -37,7 +37,7 @@ Which table a card gets:
+ The emit rule: per cell, the fastest rows count if it takes at least 3% off the plain kernel's time, else 0; shapes of one
+ class that disagree give 0; a class with no measured shape copies its neighbour below.
+ 
+-## The hoisted-load kernels (STRATA_MMVQ_IL_PF, sm_80 only so far)
++## The hoisted-load kernels (STRATA_MMVQ_IL_PF: sm_80; STRATA_MMVQ_IL_86Q: sm_86 Qwen4 cells)
+ 
+ `STRATA_MMVQ_IL_PF=1` lets a second table pick, per cell, a variant of `native_mmvq_il` that issues every weight load of a
+ group before its dots and forms the dots as exact integers (`kIlPf_80` for 2-4 tokens and `kIlPf58_80` for 5-8, in
+@@ -46,6 +46,11 @@ variant gives the same bits as the plain kernels. Only Q6_K has cells so far: on
+ kernel for Q4_K / Q5_K / IQ4_XS within the run-to-run noise. Unset or 0 keeps today's kernels; `=2` to `=6` run one variant
+ for every type and shape (A/B only).
+ 
++sm_86 (RTX 3090) has cells for the Qwen4-35B-A3B UD-IQ4_XS dense Q5_K shapes (`kIlPf_86_q4`: attn_gate 2048 -> 4096 and
++attn_qkv 2048 -> 8192; variant 4 at 2 tokens, variant 6 at 4 tokens, rows 1; 3 tokens keeps the plain kernel) and the verify LM head (Q6_K 2048 -> 248320: variant 3 at 2 rows a warp for 2-4 tokens, the 2-token cell
++taking the interleaved kernel in place of b6_mmvq_rows: one call 555 -> 483 us, 534 -> 490, 561 -> 511 us). `STRATA_MMVQ_IL_86Q=1`
++(opt-in) takes them in q4_lite builds, with the 5-8 token cells of `kIlPf58_86_q4` (the plain interleaved kernel), while `STRATA_MMVQ_IL_PF` is unset; a matching `STRATA_MMVQ_IL_ROWS` cell wins, and `STRATA_MMVQ_IL_WIDE=0` turns the 5-8 token cells off. Back-to-back calls: qkv 19.5 -> 17.0 us (2 tokens), 22.2 -> 20.4 us (4 tokens); gate 10.6 -> 9.8, 13.6 -> 12.3 us.
++
+ To measure a card: `build/mmvq_il_parity --bench --emit-table --pf 0,3,4` (`--emit-table` must come right after `--bench`).
+ Every listed variant is bit-checked against native_mmvq first, then timed interleaved per case (`--rounds N` rounds of 100
+ calls, default 5; the median per variant on the `PFBENCH` lines). The last block (`variant << 4 | rows over --pf`) is in the
+diff --git a/docs/NVIDIA_V100.md b/docs/NVIDIA_V100.md
+index fb83be69a..4c45027ba 100644
+--- a/docs/NVIDIA_V100.md
++++ b/docs/NVIDIA_V100.md
+@@ -77,7 +77,7 @@ These switches are opt-in (either multi-GPU topology-specific or non-bitwise FP
+ | `STRATA_GR_V70=1` | The token-split hyper-connection read: one warp per row and token for the down and up projections. Bitwise the default read; each card checks it at start-up against the default read at 1-8 tokens and keeps the default read if any output differs. |
+ | `STRATA_Q8_GATHER_WIDE=0` | Turns off the 8-wide int8 KV gather (#1095) that the experimental build uses below compute capability 7.5. |
+ | `STRATA_GDN_REC_WARP=2` | The chain-split DeltaNet recurrence of the prompt (#1098). Changes the FP32 summation order, so the default stays the pipelined kernel. `1` is the bit-exact sync-free variant; `STRATA_GDN_CHUNK=1` the chunked path. |
+-| `STRATA_Q8_V70=1` | The dense Q8_0 GEMV of 2-4 columns with its block loop unrolled (`n_in` a multiple of 1024). Bitwise the default kernel. Not taken with `STRATA_TSUM=1`. |
++| `STRATA_Q8_V70=1` | The dense Q8_0 GEMV of 2-4 columns with its block loop unrolled (`n_in` a multiple of 1024). Bitwise the default kernel. Not taken with `STRATA_TSUM=1`. On sm_86 the switch works in q4_lite builds, where it also covers the paired call (`native_mmvq_pair`). |
+ 
+ Volta's tensor cores take FP16 only. A model's BF16 weights are converted, and a weight outside FP16's range would saturate (none
+ did in the check in the history section).
+diff --git a/docs/SETTINGS.md b/docs/SETTINGS.md
+index 79653a22d..718dd999a 100644
+--- a/docs/SETTINGS.md
++++ b/docs/SETTINGS.md
+@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
+ A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
+ puts it in the model's run configuration.
+ 
+-## Switches you can turn on (619)
++## Switches you can turn on (624)
+ 
+ Off unless you set them. The last column says where each one is described.
+ 
+@@ -26,6 +26,7 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_ARENA_RAM_WAIT_S` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_ARGMAX_MULTI` | number | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
+ | `STRATA_ARGMAX_ROWS_SM70` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md) |
++| `STRATA_ATTN_PF` | number | NVIDIA and AMD | - |
+ | `STRATA_ATTN_PRE75` | on / off | NVIDIA and AMD, Intel Arc | [NVIDIA_V100.md](NVIDIA_V100.md), [OLDER_GPUS.md](OLDER_GPUS.md), [README.md](bench-results/2026-10-04-rdna2-pre75-attention/README.md) |
+ | `STRATA_ATTN_PRE75_SLOTS` | number | NVIDIA and AMD | - |
+ | `STRATA_ATTN_RS` | number | Intel Arc | [INTEL.md](INTEL.md) |
+@@ -138,6 +139,7 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_HC_Q8_FAST` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_HC_Q8_Q4` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_HC_Q8_TC` | number | NVIDIA and AMD | - |
++| `STRATA_HC_Q8_UP32` | number | NVIDIA and AMD | - |
+ | `STRATA_HC_REQ8` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_HEAD_HOST` | on / off | NVIDIA and AMD | - |
+ | `STRATA_HEAD_WIDE2` | on / off | NVIDIA and AMD | - |
+@@ -162,6 +164,7 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_I8_DBG` | number | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
+ | `STRATA_I8_DEFER` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_I8_GRF` | number | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
++| `STRATA_I8_MMA` | text | NVIDIA and AMD | - |
+ | `STRATA_I8_MT` | number | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
+ | `STRATA_I8_PASCAL_GRID` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_I8_WG` | number | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
+@@ -350,6 +353,7 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_MIRROR_DROP_CACHE` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
+ | `STRATA_MIRROR_MIB` | number | Intel Arc | [INTEL.md](INTEL.md), [INTEL_ARC.md](INTEL_ARC.md), [README.md](bench-results/2026-10-04-community-2x-arc-pro-b60/README.md) |
+ | `STRATA_MMQ_GROUP_SORT` | text | NVIDIA and AMD | - |
++| `STRATA_MMVQ_IL_86Q` | number | NVIDIA and AMD | [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md) |
+ | `STRATA_MMVQ_IL_89` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
+ | `STRATA_MMVQ_IL_PF` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md) |
+ | `STRATA_MMVQ_IL_ROWS` | on / off | NVIDIA and AMD | [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md) |
+@@ -618,6 +622,7 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_TOPK_OLD` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_TOPK_WIDE_V2` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_TQ_ISA` | on / off | CPU | [GYRO.md](GYRO.md) |
++| `STRATA_UC_SWZ` | number | NVIDIA and AMD | - |
+ | `STRATA_UMA_COHERENT` | number | AMD | - |
+ | `STRATA_UMA_HEADROOM_GIB` | number | NVIDIA and AMD, Intel Arc | [INTEL.md](INTEL.md), [INTEL_ARC.md](INTEL_ARC.md), [STRIX_HALO.md](STRIX_HALO.md) |
+ | `STRATA_UNBUFFERED_LOAD` | on / off | NVIDIA and AMD, Intel Arc | [QUANTS.md](QUANTS.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md), [README.md](bench-results/2026-10-01-community-rtx-5090-5950x/README.md) |
+@@ -636,7 +641,7 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
+ | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
+ 
+-## Switches that go back to earlier behaviour (269)
++## Switches that go back to earlier behaviour (270)
+ 
+ These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
+ version made it the default.
+@@ -764,6 +769,7 @@ version made it the default.
+ | `STRATA_INK_TIER` | on / off | NVIDIA and AMD | v0.2.21 | - |
+ | `STRATA_INK_VRAM_GUARD` | on / off | NVIDIA and AMD | v0.2.25 | [INKLING_KV.md](INKLING_KV.md) |
+ | `STRATA_IQ_MT_MIN` | on / off | NVIDIA and AMD, CPU | v0.2.16 | [BATCHING.md](BATCHING.md), [DETAILS.md](DETAILS.md), [OLDER_GPUS.md](OLDER_GPUS.md) |
++| `STRATA_IQ_SUB64` | on / off | NVIDIA and AMD | - | - |
+ | `STRATA_KEEP_MAPPING` | on / off | NVIDIA and AMD | v0.2.16 | - |
+ | `STRATA_KV_HOST_DMA` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
+ | `STRATA_L32_BIGSLOTS` | on / off | NVIDIA and AMD | v0.2.25 | - |
+diff --git a/engine/cmake/backends/cuda.cmake b/engine/cmake/backends/cuda.cmake
+index 11b846cd7..d064eb1cf 100644
+--- a/engine/cmake/backends/cuda.cmake
++++ b/engine/cmake/backends/cuda.cmake
+@@ -301,6 +301,16 @@ macro(strata_cuda_prompt_tests)
+       target_link_libraries(tree_verify_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+       add_test(NAME tree_verify_parity COMMAND tree_verify_parity)
+       set_tests_properties(tree_verify_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
++      # the unrolled Q8_0 GEMV (2-4 columns, sm_70 / sm_86 q4_lite): bitwise the default kernel, single and paired (77 elsewhere)
++      add_executable(q8_unroll_parity tests/cuda/q8_unroll_parity.cu)
++      target_link_libraries(q8_unroll_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
++      add_test(NAME q8_unroll_parity COMMAND q8_unroll_parity)
++      set_tests_properties(q8_unroll_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
++      # gr_upmix's grouped block order (STRATA_UC_SWZ, sm_86, q4_lite): bitwise the default order (77 elsewhere)
++      add_executable(prefill_86q_parity tests/cuda/prefill_86q_parity.cpp)
++      target_link_libraries(prefill_86q_parity PRIVATE strata_prefill ${_strata_gpu_runtime_target})
++      add_test(NAME prefill_86q_parity COMMAND prefill_86q_parity)
++      set_tests_properties(prefill_86q_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+       # Clean-room MIT Blackwell sm_120a hardware NVFP4 grouped decode/verify parity & bench (77 off sm_120/sm_121)
+       add_executable(nvfp4_decode_sm120_test tests/cuda/nvfp4_decode_sm120_test.cpp)
+       target_link_libraries(nvfp4_decode_sm120_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+diff --git a/engine/include/strata/kernels/fused_gr.hpp b/engine/include/strata/kernels/fused_gr.hpp
+index caae71f3a..0e65fbe10 100644
+--- a/engine/include/strata/kernels/fused_gr.hpp
++++ b/engine/include/strata/kernels/fused_gr.hpp
+@@ -75,6 +75,8 @@ constexpr int kFusedGrWideT = kWindowMaxT;
+ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
+                          unsigned long long* stamp_buf = nullptr, int stamp_i0 = 0);
+ 
++/// The tests only: STRATA_HC_Q8_UP32 off (0) / on (1), -1 = the environment; returns whether the current card takes that read now.
++bool fused_gr_hc_up32(int on);
+ /// The bench only: the AMD latency-hidden kernels on (1) or off (0); -1 = STRATA_GR_FAST.
+ void fused_gr_set_fast(int on);
+ /// The bench only: the v3 read's weight-prefetch kernels (STRATA_GR_V3_PF, bit 0 down / bit 1 up) for every read; -1 = the environment.
+diff --git a/engine/include/strata/kernels/i8_expert_rule.hpp b/engine/include/strata/kernels/i8_expert_rule.hpp
+index ff8da3b05..86c2f04a4 100644
+--- a/engine/include/strata/kernels/i8_expert_rule.hpp
++++ b/engine/include/strata/kernels/i8_expert_rule.hpp
+@@ -118,6 +118,46 @@ inline int i8_tile_volta(int two_block_tile, int64_t avg, bool h_ok) { return h_
+ /// STRATA_I8_SM70 read as a state (1 / 0 / -1 not set): the Volta tile rule above and the global grid are on unless it is 0.
+ inline bool i8_volta_rule_on(int state) { return state != 0; }
+ 
++// Tile 6 (src/kernels/cuda/i8t_ampere.cuh: the int8 products on the m16n8k32 tensor cores, bit-identical output) runs only in the configurations it was measured in: an
++// sm_86 card (RTX 3090), the Qwen4-35B-A3B expert format pairs of i8t_pair at its shape (n_embd 2048, n_ff 512; the q4_lite build, whose compiled geometry is
++// 256 experts / top 8), in the q4_lite CUDA build with the q4_opt changes on (strata/core/q4_opt.hpp: STRATA_Q4_OPT defined, not 0 at run time).
++// On request only (STRATA_I8_MMA=1); anywhere else, and with the switch unset, the stock tiles run.
++inline constexpr int64_t kI8tEmbd = 2048, kI8tFf = 512;
++/// entries an expert a launch needs on average before tile 6 takes it (below that the dp4a tiles are as fast)
++inline constexpr int64_t kI8tMinAvg = 24;
++/// The expert format pairs tile 6 was measured on, both projections.
++struct I8tPair { int gu, d; };
++inline constexpr I8tPair kI8tPairs[] = {
++    {23, 12},   // UD-IQ4_XS: IQ4_XS gate/up, Q4_K down
++    {12, 12},   // ggml-org Q4_K_M, 20 of its 40 layers: Q4_K gate/up and down
++    {12, 14},   // ggml-org Q4_K_M, the other 20: Q4_K gate/up, Q6_K down (its two-scale form)
++    {12, 13},   // Unsloth UD-Q4_K_XL: Q4_K gate/up, Q5_K down
++    {13, 14},   // Unsloth UD-Q4_K_XL: Q5_K gate/up, Q6_K down
++    {21, 12},   // Unsloth UD-Q3_K_XL: IQ3_S gate/up, Q4_K down
++    {14, 14},   // Unsloth UD-Q5_K_XL: Q6_K gate/up and down (the two-scale form on both)
++};
++constexpr bool i8t_pair(int gu_type, int d_type) {
++    for (const I8tPair& p : kI8tPairs)
++        if (p.gu == gu_type && p.d == d_type) return true;
++    return false;
++}
++/// The formats kI8tPairs names, per projection: the only tile-6 instances compiled (i8_launch).
++constexpr bool i8t_built(int type, bool gate_up) {
++    for (const I8tPair& p : kI8tPairs)
++        if ((gate_up ? p.gu : p.d) == type) return true;
++    return false;
++}
++/// A compute capability 8.6 card that emulates no other one (`cc` = strata::cc_of(major, minor)).
++inline bool i8t_card(int major, int minor, int cc) { return major == 8 && minor == 6 && cc == 86; }
++/// `sm86` i8t_card, with sm_80+ code in the binary (HIP never); `q4_opt` strata::core::q4_opt_enabled().  The q4_lite build fixes the expert count (256, top 8).
++inline bool i8t_allowed(bool sm86, int gu_type, int d_type, int64_t n_embd, int64_t n_ff, bool q4_opt) {
++    return sm86 && q4_opt && i8t_pair(gu_type, d_type) && n_embd == kI8tEmbd && n_ff == kI8tFf;
++}
++/// STRATA_I8_MMA: on only when it starts with 1.
++inline bool i8t_switch_on(const char* v) { return v != nullptr && v[0] == '1'; }
++/// The pick with the switch `on`: from kI8tMinAvg entries an expert (`avg`); STRATA_I8_TM (`tm_req`, 0 not set) = 6 drops that floor, another tile keeps it out.
++inline bool i8t_takes(bool on, bool allowed, int tm_req, int64_t avg) { return on && allowed && (tm_req > 0 ? tm_req == 6 : avg >= kI8tMinAvg); }
++
+ // The Tesla P100 (compute capability 6.0) in a build without MMQ.  There the build WITH MMQ takes the FP16 prompt path by default (prefill.cpp gp100_fp16_default: GP100 has no
+ // dp4a), so the unset-switch int8 default of a build without MMQ (i8_switch_effective) must not replace it where the int8 kernel loses to it.  Measured on the P100 (OUT build,
+ // prompt read ms int8 / FP16, par/RESULTS-P100-GATE.md): 300 0.874, 600 0.865, 1,000 0.844, then 1,200 1.196, 1,500 1.142, 2,048 1.085, 8,192 1.081: the step sits at the chunk size from
+diff --git a/engine/include/strata/kernels/native_mmvq.hpp b/engine/include/strata/kernels/native_mmvq.hpp
+index a5a47c99b..eff691892 100644
+--- a/engine/include/strata/kernels/native_mmvq.hpp
++++ b/engine/include/strata/kernels/native_mmvq.hpp
+@@ -180,6 +180,9 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
+ int native_mmvq_il_rows_for(int cc, int ggml_type, int ncols, int n_out);
+ // Tests and benchmarks: every native_mmvq_il call takes `rows` a warp (0: the table).
+ void native_mmvq_il_tune(int rows);
++/// tests: the unrolled Q8_0 kernel for 2-4 columns (q8_v70_kernel) forced off (0) / on (1, on the cards that build it: sm_70, sm_86 in q4_lite builds), -1 the default;
++/// true: the current card's calls of its shapes run it now
++bool native_mmvq_set_q8_unroll(int on);
+ // Tests and benchmarks: the P1 / P2 kernel variant for every native_mmvq_il call (0: today's kernel, 2-6 as
+ // STRATA_MMVQ_IL_PF; -1: the environment).
+ void native_mmvq_il_pf(int pf);
+diff --git a/engine/include/strata/kernels/qsa_decode_attn.hpp b/engine/include/strata/kernels/qsa_decode_attn.hpp
+index 771824b66..d7f7681d2 100644
+--- a/engine/include/strata/kernels/qsa_decode_attn.hpp
++++ b/engine/include/strata/kernels/qsa_decode_attn.hpp
+@@ -80,9 +80,12 @@ struct QsaAttnSlotPools {
+ /// otherwise calls split into groups of at most 8. Unsupported combinations return false for caller fallback.
+ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
++/// For src/kernels/qsa_merge_daily_parity.cpp: the current card has STRATA_ATTN_PF's kernels (sm_86, a q4_lite build with sm_86 code).
++bool qsa_decode_attn_pf_built();
+ /// For src/kernels/qsa_merge_daily_parity.cpp only: qsa_decode_attn_batch's two passes apart, whatever the environment
+ /// says.  `chunks_only` runs the chunk pass into `scratch` with `daily_chunk` 0: attn_chunk_kernel (upstream's default),
+-/// 1: the Daily's (attn_chunk_kernel_pre75, what STRATA_ATTN_DAILY=1 picks on CUDA).  `merge_only` merges those
++/// 1: the Daily's (attn_chunk_kernel_pre75, what STRATA_ATTN_DAILY=1 picks on CUDA); 2: that kernel as
++/// STRATA_ATTN_PF runs it (INT8 pools only, CUDA sm_86, q4_lite).  `merge_only` merges those
+ /// partials with `v2` 0: attn_merge_kernel, 1: attn_merge_v2_kernel (STRATA_ATTN_MERGE_V2, on with STRATA_ATTN_DAILY).
+ /// Width must not exceed an unaligned cap (the chunk pass keeps its upstream contract); for aligned caps the grid
+ /// bounds widths above cap.  One input can go through every pair and the outputs be compared bit for bit.
+diff --git a/engine/include/strata/prefill/kernels.hpp b/engine/include/strata/prefill/kernels.hpp
+index e46e8341c..5bc7d68b3 100644
+--- a/engine/include/strata/prefill/kernels.hpp
++++ b/engine/include/strata/prefill/kernels.hpp
+@@ -29,6 +29,8 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
+ /// epilogue - `gated` is never written.  gfx11 and CUDA sm_80+; false (nothing launched) elsewhere.
+ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
+               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
++/// The tests only: STRATA_UC_SWZ's block order off (0) / on (1), -1 = the environment; returns whether the current card takes it now
++bool gr_upmix_swz(int on);
+ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
+                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
+                       int64_t ldx = 0, bool f16img = false);
+diff --git a/engine/src/kernels/cuda/fused_gr.cu b/engine/src/kernels/cuda/fused_gr.cu
+index d9898fe7b..1d849327e 100644
+--- a/engine/src/kernels/cuda/fused_gr.cu
++++ b/engine/src/kernels/cuda/fused_gr.cu
+@@ -6,6 +6,7 @@
+ #include "strata/core/dispatch_stats.hpp"
+ #include "strata/core/defaults_026.hpp"
+ #include "strata/core/q4_opt.hpp"
++#include "strata/core/per_device_flag.hpp"
+ #define STRATA_Q81_FASTMATH_DIV 1   // #3948: the q8_1 tails divide as native_mmvq.cu (--use_fast_math) does, see q8_1_finite.hpp
+ #include "strata/kernels/q8_1_finite.hpp"   // #606: q8_1_ds
+ #include "strata/core/geometry.hpp"
+@@ -4292,7 +4293,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_q4_8_kernel(GrMulti m, co
+ 
+ // =================================================================================================
+ // w4-hc-t8-fast: 0-ULP bit-exact q4_lite sm_120 fast Q8_0 HC up/mid path (STRATA_HC_Q8_FAST=1
+-// default on sm_120, =0 base, =2 fast without DSM cluster). Zero changes on flash_next or HIP.
++// default on sm_120, =0 base, =2 fast without DSM cluster; 32 columns a block: STRATA_HC_Q8_UP32=1). Zero changes on flash_next or HIP.
+ //   - Keeps base gr_down_q8_q4_kernel untouched (fastest at T=8 and 0-ULP bit-exact ssg/part).
+ //   - gr_mid_q8_tc_q4_fast_kernel<T>: pdl_trigger() at entry so gr_up's 256 CTAs launch early and
+ //     hide all 80 gr_mid launches behind GDDR7 cp.async.cg weight DMA.
+@@ -4626,6 +4627,183 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_q4_fast_kernel(GrMulti m,
+ #endif
+ }
+ 
++// STRATA_HC_Q8_UP32=1 (opt-in, sm_86): gr_up_q8_tc_q4_fast_kernel with 32 columns and 1024 threads a block: the four 8-column slices of a
++// q8_1 group run side by side in one block (64 blocks, one an SM), which quantizes the group itself.  No counter, no fence, no
++// readback, and SiLU(lo) is computed by 64 blocks instead of 256, so no mid launch either.  The same arithmetic per value.
++// The down kernel is the default read's (gr_down_q8_fast_kernel); with STRATA_HC_Q8_Q4=1 or STRATA_HC_Q8_FAST=1|2 the q4 one.
++constexpr int UP32_THREADS = 1024;
++template <int T>
++__global__ void __launch_bounds__(UP32_THREADS) gr_up_q8_tc_q4_32_kernel(GrMulti m, const float* part, const float* ssg) {
++#if STRATA_GR_Q8_TC_SM80 && __CUDA_ARCH__ == 860   // an empty body elsewhere, never launched (hc_q8_up32_on)
++    constexpr int NB_UP = LR / 32;                       // 8
++    constexpr int SLICES = 32 / UP8_COLS;                // 4
++    constexpr int STREAM_U4 = UP8_COLS * NB_UP * Q8B / 16;   // 136
++    static_assert(SLICES * THREADS == UP32_THREADS, "a slice is one 256-thread block of the 8-column kernel");
++    union WeightsOrSums {                                // 34,816 B; the sums are written once the weights are read
++        uint4 w[SLICES][HC][STREAM_U4];
++        float p[SLICES][4][HC][T][UP8_COLS];
++    };
++    __shared__ alignas(16) int8_t lo_q[T][LR];
++    __shared__ float lo_d[T][NB_UP];
++    __shared__ float rsS[T][HC];
++    __shared__ float mix[T][32];
++    __shared__ alignas(16) WeightsOrSums u;
++
++    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
++    const int sl = t / THREADS, sw = warp & (WARPS - 1);   // the slice and the warp in it
++    const int g0 = blockIdx.x * 32, d0 = g0 + sl * UP8_COLS;
++
++    {
++        const int lc = sw & 3;
++        const uint4* src4 = reinterpret_cast<const uint4*>(m.a[0].q8_up + (size_t) (lc * N + d0) * NB_UP * Q8B);
++        for (int i = (sw >> 2) * 32 + lane; i < STREAM_U4; i += 64) cp_async16(&u.w[sl][lc][i], src4 + i);
++        cp_async_commit();
++    }
++    if (t < T * HC) {
++        const int k = t / HC, c = t - k * HC;
++        float ss = 0.0f;
++#pragma unroll
++        for (int j = 0; j < Q8_CPS; ++j) ss += ssg[k * Q8_NKC + c * Q8_CPS + j];
++        const float rs = rsqrtf(fmaf(ss, 1.0f / (float) N, m.a[k].eps));
++        rsS[k][c] = rs;
++        if (blockIdx.x == 0) m.a[k].rs[c] = rs;
++    }
++    __syncthreads();
++    for (int kb = warp; kb < T * NB_UP; kb += UP32_THREADS / 32) {
++        const int k = kb / NB_UP, b = kb - k * NB_UP, r = b * 32 + lane;
++        float sum = 0.0f;
++#pragma unroll
++        for (int c = 0; c < HC; ++c) {
++            float p = 0.0f;
++#pragma unroll
++            for (int j = 0; j < Q8_CPS; ++j) p += part[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + r];
++            sum = fmaf(rsS[k][c], p, sum);
++        }
++        const float x = sum / (float) HC;
++        const float xv = x / (1.0f + __expf(-x));
++        float amax = fabsf(xv);
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
++        const float dx = amax * (1.0f / 127.0f);
++        const float inv = dx > 0.0f ? (1.0f / dx) : 0.0f;
++        int qv = dx > 0.0f ? __float2int_rn(xv * inv) : 0;
++        qv = max(-127, min(127, qv));
++        lo_q[k][r] = (int8_t) qv;
++        if (lane == 0) lo_d[k][b] = dx;
++    }
++    if (blockIdx.x == 0 && (m.a[0].w_inject != nullptr || m.a[0].q8_inject != nullptr) && t < T * HC) {
++        const int k = t / HC, ir = t - k * HC;
++        float sum = 0.0f;
++#pragma unroll
++        for (int c = 0; c < HC; ++c) {
++            float p = 0.0f;
++#pragma unroll
++            for (int j = 0; j < Q8_CPS; ++j) p += part[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + LR + ir];
++            sum = fmaf(rsS[k][c], p, sum);
++        }
++        m.a[k].inject_out[ir] = sum;
++    }
++    cp_async_wait0();
++    __syncthreads();
++
++    const int c0 = (sw & 1) * 2, c1 = c0 + 1, kh = sw >> 1;
++    const int g = lane >> 2, tig = lane & 3, t0 = 2 * tig, t1 = t0 + 1;
++    const uint8_t* w0 = reinterpret_cast<const uint8_t*>(u.w[sl][c0]) + (size_t) g * NB_UP * Q8B;
++    const uint8_t* w1 = reinterpret_cast<const uint8_t*>(u.w[sl][c1]) + (size_t) g * NB_UP * Q8B;
++    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {   // an even block starts on a word, an odd one two bytes after one (Q8B = 34)
++        const int b = kh * 2 + i;
++        const uint32_t* p0 = reinterpret_cast<const uint32_t*>(w0 + b * Q8B - 2 * i);
++        const uint32_t* p1 = reinterpret_cast<const uint32_t*>(w1 + b * Q8B - 2 * i);
++        const float dw0 = q8_half(i ? p0[0] >> 16 : p0[0] & 0xffffu);
++        const float dw1 = q8_half(i ? p1[0] >> 16 : p1[0] & 0xffffu);
++        const uint32_t a0 = i ? p0[1 + tig] : __funnelshift_r(p0[tig], p0[tig + 1], 16);
++        const uint32_t a2 = i ? p0[5 + tig] : __funnelshift_r(p0[4 + tig], p0[5 + tig], 16);
++        const uint32_t a1 = i ? p1[1 + tig] : __funnelshift_r(p1[tig], p1[tig + 1], 16);
++        const uint32_t a3 = i ? p1[5 + tig] : __funnelshift_r(p1[4 + tig], p1[5 + tig], 16);
++        const uint32_t b0 = (g < T) ? *reinterpret_cast<const uint32_t*>(&lo_q[g][b * 32 + tig * 4]) : 0u;
++        const uint32_t b1 = (g < T) ? *reinterpret_cast<const uint32_t*>(&lo_q[g][b * 32 + 16 + tig * 4]) : 0u;
++        int32_t d[4] = {0, 0, 0, 0};
++        gr_mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
++        if (t0 < T) {
++            const float dx0 = lo_d[t0][b];
++            acc[0] = fmaf(dw0 * dx0, (float) d[0], acc[0]);
++            acc[2] = fmaf(dw1 * dx0, (float) d[2], acc[2]);
++        }
++        if (t1 < T) {
++            const float dx1 = lo_d[t1][b];
++            acc[1] = fmaf(dw0 * dx1, (float) d[1], acc[1]);
++            acc[3] = fmaf(dw1 * dx1, (float) d[3], acc[3]);
++        }
++    }
++    __syncthreads();   // every weight is read: the sums take their place
++    if (t0 < T) { u.p[sl][kh][c0][t0][g] = acc[0]; u.p[sl][kh][c1][t0][g] = acc[2]; }
++    if (t1 < T) { u.p[sl][kh][c0][t1][g] = acc[1]; u.p[sl][kh][c1][t1][g] = acc[3]; }
++    __syncthreads();
++
++    if (sw < T) {
++        const int sc = lane >> 3, dd = lane & 7, r_idx = sc * N + d0 + dd;
++        const auto& p = u.p[sl];
++        const float dot = (p[0][sc][sw][dd] + p[1][sc][sw][dd]) + (p[2][sc][sw][dd] + p[3][sc][sw][dd]);
++        const FusedGrArgs& a = m.a[sw];
++        float rv = a.R[r_idx];
++        if (a.apply) {
++            const float gw = 2.0f * sigmoidf_(a.inj_prev[sc] / (float) HC);
++            rv = fmaf(a.bo_prev[d0 + dd], gw, rv);
++            a.R_out[r_idx] = rv;
++        }
++        const float s0 = (rv * a.w_norm[r_idx] * rsS[sw][sc]) * sigmoidf_(dot);
++        const float s1 = __shfl_down_sync(0xffffffffu, s0, 8);
++        const float s2 = __shfl_down_sync(0xffffffffu, s0, 16);
++        const float s3 = __shfl_down_sync(0xffffffffu, s0, 24);
++        if (sc == 0) {
++            float sum = 0.0f;
++            sum += s0; sum += s1; sum += s2; sum += s3;
++            const float mv = sum / (float) HC;
++            a.mixed[d0 + dd] = mv;
++            mix[sw][sl * UP8_COLS + dd] = mv;
++        }
++    }
++    if (m.a[0].q8_mixed == nullptr) return;
++    __syncthreads();
++    if (warp < T) {   // gr_q8_tail_n's quantizer
++        const float xi = mix[warp][lane];
++        float amax = fabsf(xi), sum = xi;
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
++        const float d = q8_1_finite(q81_div(amax, 127.0f));
++        const int8_t q = q8_1_quant(xi, d, amax);
++        GrQ81* y = reinterpret_cast<GrQ81*>(m.a[warp].q8_mixed) + g0 / 32;
++        y->qs[lane] = q;
++        if (lane == 0) y->ds = q8_1_ds(d, sum);
++    }
++#else
++    (void) m; (void) part; (void) ssg;
++#endif
++}
++static int g_up32 = -1;   // fused_gr_hc_up32 (tests)
++// per device: STRATA_HC_Q8_UP32=1, the Qwen4 path on, and an sm_86 card that runs sm_86 code (ptxVersion: a compute_80 PTX JIT holds the empty body)
++static bool hc_q8_up32_on() {
++    static const bool env = [] { const char* v = std::getenv("STRATA_HC_Q8_UP32"); return v != nullptr && std::atoi(v) != 0; }();
++    if (!(g_up32 >= 0 ? g_up32 != 0 : env) || !strata::core::q4_opt_enabled()) return false;
++    static strata::core::PerDeviceFlag<> flag;
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
++    return flag.get(dev, [](int d) {
++        int ma = 0, mi = 0;
++        cudaFuncAttributes fa{};
++        const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
++                        cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && ma == 8 && mi == 6 &&
++                        cudaFuncGetAttributes(&fa, gr_up_q8_tc_q4_32_kernel<1>) == cudaSuccess && fa.ptxVersion == 86;
++        if (!ok) (void) cudaGetLastError();
++        return ok;
++    });
++}
++#define STRATA_HC_UP32_BUILT 1
++
+ template <int T, bool FROM_MID>
+ static bool gr_up_q4_cluster_ok() {
+     static std::atomic<int> ok[64]{};
+@@ -4786,18 +4964,23 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
+         }();
+ #if !defined(__HIPCC__)
+         const int fast_mode = hc_q8_fast_mode();
+-        if (tc_mode == 1 && fast_mode > 0 && q4_sm80_bin &&
++        const bool up32 = hc_q8_up32_on();
++        if (tc_mode == 1 && (fast_mode > 0 || up32) && q4_sm80_bin &&
+             (reinterpret_cast<uintptr_t>(ssg) & 15u) == 0 &&
+             (reinterpret_cast<uintptr_t>(m.a[0].q8_up) & 15u) == 0) {
+             const bool use_cl = (fast_mode == 1);
+             if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+-            if constexpr (T <= 2) {
++            if (fast_mode <= 0) {   // STRATA_HC_Q8_UP32 alone: the default read's down kernel, so the read keeps the default's bits
++                launch_down_fast_pfs<T>(m, part, ssg, st);
++            } else if constexpr (T <= 2) {
+                 gr_down_q8_q4_kernel<T, 1, false><<<dim3(LR / WARPS + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+             } else {
+                 gr_down_q8_q4_kernel<T, 2, true><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+             }
+             if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+-            if constexpr (T <= 2) {
++            if (up32) {
++                gr_up_q8_tc_q4_32_kernel<T><<<N / 32, UP32_THREADS, 0, st>>>(m, part, ssg);
++            } else if constexpr (T <= 2) {
+                 launch_gr_up_q4_fast<T, false>(m, part, ssg, st, use_cl);
+             } else {
+                 launch_pdl(gr_mid_q8_tc_q4_fast_kernel<T>, dim3(T), dim3(THREADS), 0, st, m, part, ssg);
+@@ -7688,6 +7871,16 @@ void fused_gr_persist_init() {}
+ bool fused_gr_read_persist(const FusedGrArgs*, int, void*) { return false; }
+ #endif
+ 
++bool fused_gr_hc_up32(int on) {
++#if defined(STRATA_HC_UP32_BUILT)
++    g_up32 = on;
++    return hc_q8_up32_on();
++#else
++    (void) on;
++    return false;
++#endif
++}
++
+ }  // namespace strata::kernels
+ 
+ 
+diff --git a/engine/src/kernels/cuda/i8_expert.cuh b/engine/src/kernels/cuda/i8_expert.cuh
+index d2381c1fd..b7efe23fd 100644
+--- a/engine/src/kernels/cuda/i8_expert.cuh
++++ b/engine/src/kernels/cuda/i8_expert.cuh
+@@ -1153,6 +1153,10 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
+ 
+ #if !defined(__HIPCC__)
+ #include "i8h_volta.cuh"   // TUNE-0216: the Volta tensor-core form (tile code 5)
++#ifdef STRATA_Q4_OPT   // the q4_lite build only
++#define I8T_BUILT 1
++#include "i8t_ampere.cuh"   // the sm_86 int8 tensor-core form (tile code 6)
++#endif
+ #endif
+ 
+ // ---------------------------------------------------------------- host side
+@@ -1231,6 +1235,9 @@ template <int T>
+ size_t i8_sm(int tm, bool gg = false) {
+ #if !defined(__HIPCC__)
+     if (tm == 5) return I8HSmem<T>::bytes;
++#endif
++#ifdef I8T_BUILT
++    if (tm == 6) return I8TSmem<T>::bytes;
+ #endif
+     if (gg && i8_gg_type(T) && tm != 8) return tm <= 2 ? I8Smem<T, 2, true>::bytes : tm == 3 ? I8Smem<T, 3, true>::bytes : I8Smem<T, 4, true>::bytes;
+     return tm == 8 ? I8BSmem<T>::bytes : tm <= 2 ? I8Smem<T, 2>::bytes : tm == 3 ? I8Smem<T, 3>::bytes : I8Smem<T, 4>::bytes;
+@@ -1289,12 +1296,31 @@ void i8h_launch(const I8Args& a, cudaStream_t s) {
+     i8_note_launch(GU, 5, smem);
+ }
+ #endif
++#ifdef I8T_BUILT
++template <int T, bool GU>
++void i8t_launch(const I8Args& a, cudaStream_t s) {
++    constexpr size_t smem = I8TSmem<T>::bytes;
++    static_assert(smem <= 48 * 1024);   // (no opt-in to more shared memory needed)
++    const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 32 : a.L.n_embd / 64));
++    if constexpr (GU)
++        i8t_kernel<T, true><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L);
++    else
++        i8t_kernel<T, false><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_dst, a.hq, nullptr, a.out, a.L);
++    i8_note_launch(GU, 6, smem);
++}
++#endif
+ template <int T, bool GU>
+ void i8_launch(int tm, const I8Args& a, cudaStream_t s) {
+ #if !defined(__HIPCC__)
+     if constexpr (i8h_type(T)) {
+         if (tm == 5) { i8h_launch<T, GU>(a, s); return; }   // the Volta tensor-core form (native_expert_i8 takes tile 5 only on a compute capability 7.0 card)
+     }
++#ifdef I8T_BUILT
++    if constexpr (strata::kernels::i8t_built(T, GU)) {
++        static_assert(i8t_type(T));
++        if (tm == 6) { i8t_launch<T, GU>(a, s); return; }   // the sm_86 int8 tensor-core form (native_expert_i8 takes tile 6 only where i8t_allowed says so)
++    }
++#endif
+ #endif
+     if (tm == 8) { i8b_launch<T, GU>(a, s); return; }
+     if (tm <= 2) i8_launch_tm<T, GU, 2>(a, s);
+diff --git a/engine/src/kernels/cuda/i8t_ampere.cuh b/engine/src/kernels/cuda/i8t_ampere.cuh
+new file mode 100644
+index 000000000..dfee4c5d4
+--- /dev/null
++++ b/engine/src/kernels/cuda/i8t_ampere.cuh
+@@ -0,0 +1,300 @@
++// src/kernels/cuda/i8t_ampere.cuh - the sm_86 int8 tensor-core form of the int8 expert kernels (tile code 6): the same products as i8_kernel, on mma.sync
++// m16n8k32 s8.  Included by i8_expert.cuh (inside iq_kernels.cu's anonymous namespace) after i8h_volta.cuh; it uses the tile kernels' decode (i8_load /
++// i8_pack / i8_convert), their activation image and their tile tables.  CUDA only; the device code is built for sm_80 to sm_86, every other architecture compiles a trap.
++//
++// Why.  Layers whose formats the fused kernels of moe_fused_iq.cu do not take (the K-quant packs of Qwen4-35B-A3B) run their prompt experts on the dp4a tile
++// kernels, which leave an RTX 30 card's tensor pipe idle.
++//
++// Exact, by construction (the argument of i8h_volta.cuh, with integer products).  The weights' int8 codes and the activations' int8 codes go to the int8
++// mma, which sums each 32-value sub-block exactly in int32 (a fresh accumulator per sub-block).  The accumulator starts at 0x4B400000 (the bits of 1.5 * 2^23)
++// and every sub-block sum s satisfies |s| <= 32 * 127 * 127 < 2^22, so as_float(D) is 1.5 * 2^23 + s exactly, and
++// fma(as_float(D), m, -1.5 * 2^23 * m) is s * m, rounded once.  The epilogue then does what the dp4a kernels do with their integer sums, in the same order: t = s m, acc =
++// fmaf(t, base * d_x, acc), and for the formats with a minimum acc = fmaf(min, d_x * sum(a), acc), sub-block after sub-block.  t is an integer below 2^24 (the
++// dp4a kernels' own bound: IQ4_XS 516,128 x 32 < 2^24), so the float product s * m is the same number as the dp4a kernels' int product: the output is
++// bit-identical to i8_kernel's.  Q6_K has two scales per sub-block: its 16-value halves run on an m16n8k16 mma each, and the two integer products are summed as the dp4a kernels do.  The other two-scale formats keep the other tiles.
++//
++// Shape (as i8h_volta.cuh).  A block of 256 threads (8 warps) owns 64 weight rows (gate/up: 32 gate + the same 32 up features) x 64 entries of one expert, K in
++// stages of 128 values (4 sub-blocks).  Warp w: rows 16 (w % 4) .. +16 (one m16 tile), entries 32 (w / 4) .. +32 (four n8 tiles).  int8 operands in shared
++// memory, K-contiguous rows of 32 + 4 words (ldmatrix loads); one buffer, the next stage's raw bytes held in registers meanwhile.
++//
++// The m16n8k32 fragments (PTX ISA, mma.m16n8k32 .row.col, s8 inputs, s32 accumulators), g = lane / 4, q = lane % 4: A a0 = row g, k 4q..4q+3; a1 = row g + 8,
++// the same k; a2 / a3 = the same rows, k + 16.  B b0 = column (entry) g, k 4q..4q+3; b1 = k + 16.  D d0, d1 = row g, columns 2q, 2q + 1; d2, d3 = row g + 8.
++#pragma once
++
++constexpr int I8T_BM = 64;    // entries of a tile
++constexpr int I8T_LD = 36;    // words per shared row: 32 (128 int8 codes) + 4 (bank spread)
++constexpr int I8T_RS = 20;    // words per row of the scale records: 4 sub-blocks x {float m0, float -1.5 * 2^23 * m0, base, min} + 4 (the
++                              // epilogue's 8 rows of a warp then fall on 8 different 4-bank groups: no conflict on its uint4 loads)
++constexpr int I8T_DS = 72;    // floats per sub-block row of the activation scales: 64 entries + 8 (store_a's 4 sub-blocks of a lane group
++                              // fall on different banks)
++// the formats this file has a decode path for (those of kI8tPairs)
++__host__ __device__ constexpr bool i8t_type(int t) { return t == 12 || t == 13 || t == 14 || t == 21 || t == 23; }
++
++template <int T>
++struct I8TSmem {
++    static constexpr int GW = (i8_grid_words(T) + 3) / 4 * 4;
++    static constexpr int SG = i8_sign_type(T) ? 512 : 0;
++    static constexpr int SZ_W = 64 * I8T_LD, SZ_A = I8T_BM * I8T_LD;                 // words
++    static constexpr int SZ_R = 64 * I8T_RS, SZ_D = I8T_DS * 4, SZ_S = i8_min_type(T) ? I8T_DS * 4 : 0;
++    static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + SZ_W, o_r = o_a + SZ_A, o_d = o_r + SZ_R, o_s = o_d + SZ_D, o_src = o_s + SZ_S,
++                         total = (o_src + I8T_BM + 3) / 4 * 4;
++    static constexpr size_t bytes = (size_t) total * 4;
++    static_assert(64 * 65 <= SZ_W + SZ_A, "i8t: the gate/up epilogue's 64 x 65 floats must fit the operand buffers");
++};
++
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ <= 860   // what an sm_86 card can load
++// four 8 x 16-byte matrices from shared memory (each lane gives one row address): lane (g, q) gets row g, bytes 4q..4q+3 of each, which is the
++// m16n8k32 s8 fragment layout (A: rows g / g + 8 x k halves; B: entries g x k halves), so it replaces 4 scalar fragment loads with one instruction
++__device__ __forceinline__ void i8t_ldm4(uint32_t (&r)[4], const uint32_t* p) {
++    const unsigned a = (unsigned) __cvta_generic_to_shared(p);
++    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
++}
++// d = a . b + c with c the same int in all four accumulators (the 1.5 * 2^23 offset): c is a separate operand, so no accumulator is set
++// before each mma.  Not volatile: a register-only instruction, free to schedule.
++__device__ __forceinline__ void i8t_mma(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, int c) {
++    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
++        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
++        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(c));
++}
++// one 16-value half: A rows 0-7 / 8-15 of k 0-15 (a0, a1), B k 0-15 of an n8 tile (b), C zero: the exact integer sum of the 16 products
++__device__ __forceinline__ void i8t_mma16(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t b) {
++    asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
++        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
++        : "r"(a0), "r"(a1), "r"(b), "r"(0));
++}
++#endif
++
++template <int T, bool GU>
++__global__ void __launch_bounds__(I8_NT, 2)
++i8t_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
++           const int32_t* __restrict__ tile_off, const int32_t* __restrict__ ent_idx, const block_q8_1* __restrict__ A,
++           block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ <= 860   // what an sm_86 card can load
++    using SM = I8TSmem<T>;
++    extern __shared__ uint4 i8_dyn[];
++    uint32_t* const smem = (uint32_t*) i8_dyn;
++    uint32_t* const s_grid = smem;
++    uint32_t* const s_sg = smem + SM::o_sg;
++    uint32_t* const s_w = smem + SM::o_w;
++    uint32_t* const s_a = smem + SM::o_a;
++    uint32_t* const s_r = smem + SM::o_r;
++    float* const s_ad = (float*) (smem + SM::o_d);
++    float* const s_as = (float*) (smem + SM::o_s);   // the minimum formats only: d_x * the sum of the 32 activation codes, per (sub-block, entry)
++    int* const s_src = (int*) (smem + SM::o_src);
++
++    const int ng = *n_groups;
++    const int ti = blockIdx.x;
++    if (ti >= tile_off[ng]) return;
++    int lo = 0, hi = ng - 1;
++    while (lo < hi) {
++        const int mid = (lo + hi + 1) >> 1;
++        if (tile_off[mid] <= ti) lo = mid; else hi = mid - 1;
++    }
++    const int g = lo;
++    const int e_lo = grp_start[g] + (ti - tile_off[g]) * I8T_BM;
++    const int e_hi = min(grp_start[g + 1], e_lo + I8T_BM);
++    const int nv = e_hi - e_lo;
++    I8P blob = i8_uniform(I8_GPTR(grp_ptr[g]));
++    const int tid = threadIdx.x;
++    const int K = GU ? (int) L.n_embd : (int) L.n_ff;
++    const int ns = K / I8_KS;
++    const size_t wrb = GU ? L.gu_row : L.d_row;
++
++    if constexpr (i8_grid_words(T) > 4) {
++        const uint32_t* src = i8_grid_src<T>();
++        for (int i = tid; i < i8_grid_words(T); i += I8_NT) s_grid[i] = src[i];
++    }
++    if constexpr (i8_sign_type(T)) {   // IQ3_S: as i8_kernel's table
++        const uint32_t sb = (uint32_t) tid;
++        uint32_t mlo = 0, mhi = 0;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            mlo |= ((sb >> k) & 1u) ? (0xFFu << (8 * k)) : 0u;
++            mhi |= ((sb >> (4 + k)) & 1u) ? (0xFFu << (8 * k)) : 0u;
++        }
++        *(uint2*) (s_sg + 2 * sb) = make_uint2(mlo, mhi);
++    }
++    uint32_t kv[4] = {0, 0, 0, 0};
++    if constexpr (T == 23) {
++        const uint32_t* t = (const uint32_t*) kvalues_iq4nl;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) kv[i] = t[i];
++    }
++    if (tid < I8T_BM) s_src[tid] = (e_lo + tid < e_hi) ? (GU ? ent_idx[e_lo + tid] : e_lo + tid) : -1;
++    __syncthreads();
++
++    // decode thread: row wr of the tile, sub-block wp of the stage (as i8_kernel); activation thread: q8_1 block (tid & 3) of entry (tid >> 2)
++    const int wr = tid >> 2, wp = tid & 3;
++    uint32_t row_off;
++    if constexpr (GU) row_off = (uint32_t) ((wr >= 32 ? L.up_off : (size_t) 0) + (size_t) (blockIdx.y * 32 + (wr & 31)) * wrb);
++    else row_off = (uint32_t) (L.down_off + (size_t) (blockIdx.y * 64 + wr) * wrb);
++    const I8Off woff = i8_offs<T>(row_off, wp);
++    I8P const abase = I8_GPTR(A);
++    uint32_t a_vo;
++    {
++        const int src = s_src[tid >> 2];
++        a_vo = (uint32_t) ((size_t) (src >= 0 ? src : 0) * (size_t) ((K / 32) * 36) + (size_t) (tid & 3) * 36);
++    }
++    auto store_w = [&](int st, const uint32_t (&r)[I8NR<T>]) {
++        uint32_t q[8], w[I8NW<T>];
++        int m0, m1;
++        float base, minv = 0.0f;
++        const int ibs = (st * 4 + wp) & 7;
++        i8_pack<T>(r, ibs, w);
++        i8_convert<T>(w, s_grid, (const uint2*) s_sg, kv, q, m0, m1, base, ibs, &minv);
++        uint4* dst = (uint4*) (s_w + wr * I8T_LD + wp * 8);
++        dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
++        dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
++        // {m0, -1.5 * 2^23 * m0} for the epilogue's one FFMA: exact for |m0| < 2^22 (here |m0| <= 64)
++        if constexpr (i8_two_scales(T)) {   // Q6_K: the two integer scales, as the dp4a kernels' record (their epilogue is integer)
++            *(uint4*) (s_r + wr * I8T_RS + wp * 4) = make_uint4((uint32_t) m0, (uint32_t) m1, __float_as_uint(base), __float_as_uint(minv));
++        } else {
++            (void) m1;
++            const float m0f = (float) m0;
++            *(uint4*) (s_r + wr * I8T_RS + wp * 4) =
++                make_uint4(__float_as_uint(m0f), __float_as_uint(-12582912.0f * m0f), __float_as_uint(base), __float_as_uint(minv));
++        }
++    };
++    auto store_a = [&](const uint32_t (&ar)[9]) {
++        uint4* d = (uint4*) (s_a + (tid >> 2) * I8T_LD + (tid & 3) * 8);
++        d[0] = make_uint4(ar[1], ar[2], ar[3], ar[4]);
++        d[1] = make_uint4(ar[5], ar[6], ar[7], ar[8]);
++        s_ad[(tid & 3) * I8T_DS + (tid >> 2)] = __uint_as_float(ar[0]);   // [sub-block][entry]: a lane's two adjacent entries in one 8-byte load
++        if constexpr (i8_min_type(T)) {   // d_x * the sum of the block's 32 codes (exact integer sum, then one float multiply: i8_kernel's store_a)
++            int sum = ggml_cuda_dp4a((int) ar[1], 0x01010101, 0);
++#pragma unroll
++            for (int k = 2; k < 9; ++k) sum = ggml_cuda_dp4a((int) ar[k], 0x01010101, sum);
++            s_as[(tid & 3) * I8T_DS + (tid >> 2)] = __uint_as_float(ar[0]) * (float) sum;
++        }
++    };
++
++    const int lane = tid & 31, warp = tid >> 5;
++    const int gq = lane >> 2, tq = lane & 3;
++    const int r0 = 16 * (warp & 3);    // the warp's 16 rows
++    const int c0 = 32 * (warp >> 2);   // its 32 entries (four n8 tiles)
++    const int ntiles = min(4, max(0, (nv - c0 + 7) >> 3));   // n8 tiles of the warp that hold an entry (uniform per warp)
++    // ldmatrix row addresses (lane l: matrix l / 8, row l % 8).  A: matrices {rows 0-7, 8-15} x {k 0-15, 16-31} = a0..a3.  B, two n8 tiles a load:
++    // {tile n k 0-15, tile n k 16-31, tile n + 1 k 0-15, tile n + 1 k 16-31} = b0 / b1 of tile n, b0 / b1 of tile n + 1
++    const uint32_t* const a_ld = s_w + (r0 + (lane & 7) + 8 * ((lane >> 3) & 1)) * I8T_LD + ((lane >> 4) & 1) * 4;
++    const uint32_t* const b_ld = s_a + (c0 + (lane & 7) + 8 * ((lane >> 4) & 1)) * I8T_LD + ((lane >> 3) & 1) * 4;
++    float acc[4][4];
++#pragma unroll
++    for (int n = 0; n < 4; ++n)
++#pragma unroll
++        for (int i = 0; i < 4; ++i) acc[n][i] = 0.0f;
++
++    uint32_t wraw[I8NR<T>], ar[9];
++    i8_load<T>(blob, woff, 0, wraw);
++    {
++        I8P p = abase + a_vo;
++#pragma unroll
++        for (int k = 0; k < 9; ++k) ar[k] = i8_ldw(p + 4 * k);
++    }
++    store_w(0, wraw);
++    store_a(ar);
++    __syncthreads();
++    for (int st = 0; st < ns; ++st) {
++        if (st + 1 < ns) {   // the next stage's raw bytes into registers while this one computes
++            i8_load<T>(blob, woff, st + 1, wraw);
++            I8P p = abase + (size_t) (st + 1) * 144 + a_vo;
++#pragma unroll
++            for (int k = 0; k < 9; ++k) ar[k] = i8_ldw(p + 4 * k);
++        }
++        // a warp whose 32 entries all lie past nv (the second half of a tile of at most 32 entries) has no product anyone reads:
++        // it skips the stage's loads and mmas (uniform per warp, no barrier inside), its accumulators stay 0 and are never read
++        if (ntiles > 0)
++#pragma unroll
++        for (int blk = 0; blk < 4; ++blk) {
++            uint32_t af[4], bf01[4], bf23[4];
++            i8t_ldm4(af, a_ld + blk * 8);
++            i8t_ldm4(bf01, b_ld + blk * 8);                       // tiles 0, 1 (the rows past nv hold stale codes: their products are not used)
++            i8t_ldm4(bf23, b_ld + blk * 8 + 16 * I8T_LD);         // tiles 2, 3
++            const uint32_t bq[4][2] = {{bf01[0], bf01[1]}, {bf01[2], bf01[3]}, {bf23[0], bf23[1]}, {bf23[2], bf23[3]}};
++            // all four n8 tiles, unpredicated: no branch or warp sync around each mma.  Never out of bounds: a tile past nv reads
++            // rows c0 .. c0 + 31 of s_a, which always holds I8T_BM = 64 rows (stale codes past nv, never written from or to global
++            // memory); its products are skipped below (n >= ntiles), the down store is masked by col < nv and the gate/up epilogue
++            // reads only entries el < nv of F
++            int d[4][4], d1[4][4];   // (d1: the second 16-value half's sums, Q6_K only)
++            if constexpr (i8_two_scales(T)) {
++#pragma unroll
++                for (int n = 0; n < 4; ++n) {
++                    i8t_mma16(d[n], af[0], af[1], bq[n][0]);    // k 0-15: s0
++                    i8t_mma16(d1[n], af[2], af[3], bq[n][1]);   // k 16-31: s1
++                }
++            } else {
++                (void) d1;
++#pragma unroll
++                for (int n = 0; n < 4; ++n) i8t_mma(d[n], af, bq[n][0], bq[n][1], 0x4B400000);
++            }
++            // epilogue of the sub-block: the dp4a kernels' arithmetic on the same integers, in the same order
++            const uint4 rc0 = *(const uint4*) (s_r + (r0 + gq) * I8T_RS + blk * 4);       // row g
++            const uint4 rc1 = *(const uint4*) (s_r + (r0 + gq + 8) * I8T_RS + blk * 4);   // row g + 8
++#pragma unroll
++            for (int n = 0; n < 4; ++n) {
++                if (n >= ntiles) break;   // uniform per warp
++                const int ent0 = c0 + 8 * n + 2 * tq;                     // even: the pair ent0, ent0 + 1 in one 8-byte load
++                const float2 ad2 = *(const float2*) (s_ad + blk * I8T_DS + ent0);
++                float2 as2 = make_float2(0.0f, 0.0f);
++                if constexpr (i8_min_type(T)) as2 = *(const float2*) (s_as + blk * I8T_DS + ent0);
++#pragma unroll
++                for (int i = 0; i < 4; ++i) {
++                    const uint4 rc = i < 2 ? rc0 : rc1;
++                    const float ax = (i & 1) ? ad2.y : ad2.x;
++                    // _rn intrinsics: no contraction, so the operations are the dp4a kernels' (proof: top of the file)
++                    float t;
++                    if constexpr (i8_two_scales(T))   // the dp4a kernels' integer t = s1 m1 + s0 m0 (|s m| < 2^23: exact), converted once
++                        t = (float) (__mul24(d1[n][i], (int) rc.y) + __mul24(d[n][i], (int) rc.x));
++                    else t = __fmaf_rn(__int_as_float(d[n][i]), __uint_as_float(rc.x), __uint_as_float(rc.y));
++                    acc[n][i] = __fmaf_rn(t, __fmul_rn(__uint_as_float(rc.z), ax), acc[n][i]);
++                    if constexpr (i8_min_type(T)) acc[n][i] = __fmaf_rn(__uint_as_float(rc.w), (i & 1) ? as2.y : as2.x, acc[n][i]);
++                }
++            }
++        }
++        if (st + 1 < ns) {
++            __syncthreads();
++            store_w(st + 1, wraw);
++            store_a(ar);
++        }
++        __syncthreads();
++    }
++
++    // epilogues (as i8h_volta.cuh)
++    if constexpr (GU) {
++        // the 64 rows x 64 entries of sums through shared memory (the weight and activation buffers are free now): F[row][entry]
++        float* const F = (float*) s_w;
++#pragma unroll
++        for (int n = 0; n < 4; ++n)
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                const int row = r0 + gq + 8 * (i >> 1), col = c0 + 8 * n + 2 * tq + (i & 1);
++                F[row * 65 + col] = acc[n][i];
++            }
++        __syncthreads();
++        const int nb = (int) (L.n_ff / 32);
++        for (int e8 = 0; e8 < 8; ++e8) {   // warp w: entries 8 w .. 8 w + 7; lane: feature (gate row lane, up row 32 + lane)
++            const int el = 8 * warp + e8;
++            if (el >= nv) break;   // uniform per warp
++            const float gv = F[lane * 65 + el], uv = F[(32 + lane) * 65 + el];
++            const float h = (gv / (1.0f + __expf(-gv))) * uv;
++            float amax = fabsf(h);
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
++            const float d_inv = 127.0f / amax;
++            block_q8_1* hb = hq + (size_t) (e_lo + el) * nb + blockIdx.y;
++            hb->qs[lane] = i8_code(h, d_inv, amax);
++            if (lane == 0) i8_put_scale(hb, amax, d_inv);
++        }
++    } else {
++#pragma unroll
++        for (int n = 0; n < 4; ++n)
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                const int row = r0 + gq + 8 * (i >> 1), col = c0 + 8 * n + 2 * tq + (i & 1);
++                if (col < nv) out[(size_t) ent_idx[e_lo + col] * L.n_embd + (size_t) blockIdx.y * 64 + row] = acc[n][i];
++            }
++    }
++#else
++    (void) grp_ptr; (void) grp_start; (void) n_groups; (void) tile_off; (void) ent_idx; (void) A; (void) hq; (void) out; (void) L;
++    __trap();
++#endif
++}
+diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
+index ceb01d169..65c9e862e 100644
+--- a/engine/src/kernels/cuda/iq_kernels.cu
++++ b/engine/src/kernels/cuda/iq_kernels.cu
+@@ -8,6 +8,7 @@
+ #include "strata/kernels/window_limits.hpp"
+ #include "strata/kernels/nvfp4_decode_sm120.hpp"
+ #include "strata/core/defaults_026.hpp"
++#include "strata/core/per_device_flag.hpp"
+ #include "strata/core/q4_opt.hpp"
+ #if defined(STRATA_HAVE_Q4S)
+ #include "strata/core/q4s_header.hpp"
+@@ -1045,6 +1046,9 @@ template<int TY> inline bool split_off() {
+ template<int TY> inline constexpr bool kTqType = (TY == 144 || TY == 145 || TY == 146);
+ // the trellis types stage their int8 codebook (4 KB) too, but only where it pays: tq_stage_on() below (compute capability 6.0)
+ template<int TY> inline constexpr bool kStageIqGrid = (TY == 16 || TY == 17 || TY == 18 || TY == 19 || TY == 21 || TY == 22 || TY == 29 || kTqType<TY>);
++// the gate/up and down types of the n_embd 2048 / FF 512 sub-warp rows (iq_sub64_on: ISTA-DASLab's GSQ-RCO Qwen4 GGUFs)
++template<int TY> inline constexpr bool kSub64Gu = (TY == 16 || TY == 17 || TY == 18 || TY == 19 || TY == 21 || TY == 22 || TY == 29);
++template<int TY> inline constexpr bool kSub64Down = (TY == 16 || TY == 17 || TY == 18 || TY == 21 || TY == 22);
+ 
+ // LDS-only barrier (#3259, bsorensen110): the staging barriers of the grid / activation tables need the shared-memory stores to be
+ // visible, not a global-memory fence; on gfx12 __syncthreads() is s_wait_loadcnt_dscnt 0; s_barrier; global_inv scope:SCOPE_SE.
+@@ -1218,6 +1222,14 @@ template<> struct Split<18> {   // IQ3_XXS
+ #pragma unroll
+         for (int l0 = 0; l0 < 8; l0 += 2) {
+             const int2 grid_pos = make_int2(grid[q3[l0 + 0]], grid[q3[l0 + 1]]);
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
++            // Every iq3xxs_grid byte is >= 4, so SWAR negation is exact (same bytes as __vcmpne4 / __vsub4 and staged
++            // sign-mask tables). Guarded to < sm_120 because CUDA 13.2 adds a 24 B stack spill on sm_120/sm_121.
++            const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7Fu;
++            const uint32_t s = v | ((__popc(v) & 1u) << 7);
++            r.g[l0 + 0] = iq2_swar_neg((uint32_t) grid_pos.x, s);
++            r.g[l0 + 1] = iq2_swar_neg((uint32_t) grid_pos.y, s >> 4);
++#else
+             if constexpr (STAGE_GRID) {
+                 // The staged tables hold one mask per 7-bit sign field; bit 7 of the field is the next group's
+                 // first sign, which unpack_ksigns cancels, so masking it off is the same value.
+@@ -1232,6 +1244,7 @@ template<> struct Split<18> {   // IQ3_XXS
+                 const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+                 r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
+             }
++#endif
+         }
+         r.ls = aux32 >> 28;
+         r.dw = __half2float(bq3->d);
+@@ -1271,6 +1284,13 @@ template<> struct Split<21> {   // IQ3_S
+         for (int l0 = 0; l0 < 8; l0 += 2) {
+             const int2 grid_pos = make_int2(grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
+                                             grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
++            // Every iq3s_grid byte is odd, so SWAR negation is exact (same bytes as __vcmpne4 / __vsub4 and staged
++            // sign-mask tables). Guarded to < sm_120 because CUDA 13.2 adds a 24 B stack spill on sm_120/sm_121.
++            const uint32_t sb = signs_packed_8[l0 / 2];
++            r.g[l0 + 0] = iq2_swar_neg((uint32_t) grid_pos.x, sb);
++            r.g[l0 + 1] = iq2_swar_neg((uint32_t) grid_pos.y, sb >> 4);
++#else
+             if constexpr (STAGE_GRID) {
+                 // The staged tables hold the byte masks of a sign byte's bits 0-3 and 4-7; every iq3s_grid byte is
+                 // odd, so (g ^ mask) + (mask & 0x01010101) negates the masked bytes with no carry into the next.
+@@ -1283,6 +1303,7 @@ template<> struct Split<21> {   // IQ3_S
+                 r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
+                 r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
+             }
++#endif
+         }
+         r.ls = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
+         r.dw = __half2float(bq3->d);
+@@ -1879,16 +1900,18 @@ __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_
+ // 8-lane sub-warp row dot for K = nb * ipb == 20 (TD == 40, NVFP4 with n_ff == 640): 4 rows per warp (32 rows per
+ // 256-thread block).  Bitwise row_dot_multi's tree: warp_sum adds lane i + 16 (terms k and k + 16; lanes 20-31 hold
+ // +0) then i + 8, then 4, 2, 1 - so lane t here takes k = t (+ k = t + 16 for t < 4, else + 0) and k = t + 8 (+ 0).
+-template<int TY, int NC, bool EXACT_N = false, int NITEMS = 20>
++// NITEMS = 16 (n_ff 512: NVFP4, and the IQ down rows of iq_sub64_on) drops the k = t + 16 term; STAGE_GRID reads the
++// codebook from s_grid (stage_iq_grid's layout), as row_dot_80_sub16.
++template<int TY, int NC, bool EXACT_N = false, int NITEMS = 20, bool STAGE_GRID = false>
+ __device__ __forceinline__ void row_dot_20_sub8(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
+-                                                int t, float (&s)[NC]) {
++                                                int t, float (&s)[NC], const uint32_t* __restrict__ s_grid = nullptr) {
+     using F = Fmt<TY>;
+     using S = Split<TY>;
+ #pragma unroll
+     for (int c = 0; c < NC; ++c) s[c] = 0.0f;
+     {
+         const int k = t, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+-        const typename S::W w = S::load(row, kbx, iqs);
++        const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
+ #pragma unroll
+         for (int c = 0; c < NC; ++c)
+             if (EXACT_N || c < n) s[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+@@ -1899,7 +1922,7 @@ __device__ __forceinline__ void row_dot_20_sub8(const uint8_t* row, const block_
+     if constexpr (NITEMS > 16) {
+         if (t < 4) {
+             const int k = t + 16, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+-            const typename S::W w = S::load(row, kbx, iqs);
++            const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
+ #pragma unroll
+             for (int c = 0; c < NC; ++c)
+                 if (EXACT_N || c < n) s16[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+@@ -1910,7 +1933,7 @@ __device__ __forceinline__ void row_dot_20_sub8(const uint8_t* row, const block_
+     for (int c = 0; c < NC; ++c) s8[c] = 0.0f;
+     {
+         const int k = t + 8, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+-        const typename S::W w = S::load(row, kbx, iqs);
++        const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
+ #pragma unroll
+         for (int c = 0; c < NC; ++c)
+             if (EXACT_N || c < n) s8[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+@@ -1963,14 +1986,16 @@ __device__ __forceinline__ void row_dot_20_sub16(const uint8_t* row, const block
+ 
+ // 16-lane sub-warp row dot for K = nb * ipb == 80 (all kSplit gate/up formats with n_embd == 2560):
+ // 2 rows per warp (16 rows per 256-thread block), 100% active lanes, bitwise identical addition tree to row_dot_multi.
+-template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
++// NITEMS = 64 (n_embd 2048, iq_sub64_on): lane t takes k = t, t + 32 and k = t + 16, t + 48 - the same tree for 64 dots.
++template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false, int NITEMS = 80>
+ __device__ __forceinline__ void row_dot_80_sub16(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
+                                                  int t, float (&s)[NC], const uint32_t* __restrict__ s_grid = nullptr) {
++    static_assert(NITEMS == 80 || NITEMS == 64, "row_dot_80_sub16: 80 or 64 dots a row");
+     using F = Fmt<TY>;
+     using S = Split<TY>;
+ #pragma unroll
+     for (int c = 0; c < NC; ++c) s[c] = 0.0f;
+-    for (int k = t; k < 80; k += 32) {
++    for (int k = t; k < NITEMS; k += 32) {
+         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+         const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
+ #pragma unroll
+@@ -2330,7 +2355,9 @@ __global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long
+ // has halves of <= 4), so 4 takes such windows in one pass; 8 would take ~64-80 registers against ~48 (ptxas -v).
+ constexpr int GRP_NC = 4;
+ 
+-template<int TG, bool STAGE_GRID = kStageIqGrid<TG>, bool SUB16 = true>
++// SUB64: the 16-lane rows also for 64 calls a row (n_embd 2048, the IQ gate/up types; launch_gu sets it where
++// iq_sub64_gu holds, with the 16-row grid of native_expert_grouped's gu_sub16_rows).
++template<int TG, bool STAGE_GRID = kStageIqGrid<TG>, bool SUB16 = true, bool SUB64 = false>
+ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                               const int32_t* __restrict__ grp_start,
+                                                               const int32_t* __restrict__ n_groups,
+@@ -2427,6 +2454,49 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
+             }
+             return;
+         }
++        if constexpr (SUB64) {   // the IQ gate/up types only (launch_gu: iq_sub64_gu)
++            static_assert(kSub64Gu<TG>, "native_gu_multi_kernel: SUB64 is for the IQ gate/up types (no NVFP4 tail scale)");
++            if (xb == 64 && nb * Fmt<TG>::ipb == 64) {   // SUB64 (iq_sub64_on, n_embd 2048): row_dot_80_sub16's 64-dot form
++                const int subwarp = threadIdx.x >> 4, t = threadIdx.x & 15;
++                const int row = blockIdx.x * 16 + subwarp;            // 0 .. 2*n_ff
++                if (row >= 2 * L.n_ff) return;
++                const bool is_up = row >= L.n_ff;
++                const int r = is_up ? row - (int) L.n_ff : row;
++                const size_t w_off = (is_up ? L.up_off : 0) + (size_t) r * L.gu_row;
++                float* dst = is_up ? up : gate;
++                for (int g = blockIdx.y; g < ng; g += gridDim.y) {
++                    const int e0 = grp_start[g], e1 = grp_start[g + 1];
++                    if (e0 >= e1) continue;
++                    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
++                    const uint8_t* wr = blob + w_off;
++                    for (int e = e0; e < e1; e += GRP_NC) {
++                        const int n = min(GRP_NC, e1 - e);
++                        if (n == 1) {
++                            const int off1[1] = { ent_tok[e] * 64 };
++                            float s1[1];
++                            row_dot_80_sub16<TG, 1, true, STAGE_GRID, 64>(wr, xq, off1, 1, t, s1, s_grid);
++                            if (t == 0) dst[(size_t) e * L.n_ff + r] = s1[0];
++                        } else if (n == 2) {
++                            const int off2[2] = { ent_tok[e] * 64, ent_tok[e + 1] * 64 };
++                            float s2[2];
++                            row_dot_80_sub16<TG, 2, true, STAGE_GRID, 64>(wr, xq, off2, 2, t, s2, s_grid);
++                            if (t < 2) dst[(size_t) (e + t) * L.n_ff + r] = s2[t];
++                        } else if (n == 3) {
++                            const int off3[3] = { ent_tok[e] * 64, ent_tok[e + 1] * 64, ent_tok[e + 2] * 64 };
++                            float s3[3];
++                            row_dot_80_sub16<TG, 3, true, STAGE_GRID, 64>(wr, xq, off3, 3, t, s3, s_grid);
++                            if (t < 3) dst[(size_t) (e + t) * L.n_ff + r] = s3[t];
++                        } else {
++                            const int off4[4] = { ent_tok[e] * 64, ent_tok[e + 1] * 64, ent_tok[e + 2] * 64, ent_tok[e + 3] * 64 };
++                            float s4[4];
++                            row_dot_80_sub16<TG, 4, true, STAGE_GRID, 64>(wr, xq, off4, 4, t, s4, s_grid);
++                            if (t < 4) dst[(size_t) (e + t) * L.n_ff + r] = s4[t];
++                        }
++                    }
++                }
++                return;
++            }
++        }
+     }
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     // q4_lite (n_embd=2048 -> xb=64) IQ4_XS (TG=23) on sm_120+ wide builds: stage up to 4 group entries in smem (9 KB)
+@@ -2657,8 +2727,10 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
+     else row_dot_40_sub8<TD, NC, EXACT_N, STAGE_GRID>(row, x, off, n, t, s, s_grid);
+ }
+ 
+-// native_down_kernel with the entries taken GRP_NC at a time
+-template<int TD, bool SUB_DOWN = true, bool STAGE_TQ = false>
++// native_down_kernel with the entries taken GRP_NC at a time.  NV16_SUB8: the 8-lane rows also for the IQ down types'
++// 16 calls a row (n_ff 512; launch_down sets it where iq_sub64_d holds, with native_expert_grouped's 32-row grid);
++// STAGE_TQ then stages the IQ codebook (stage_iq_grid), as for the trellis types.
++template<int TD, bool SUB_DOWN = true, bool STAGE_TQ = false, bool NV16_SUB8 = false>
+ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                 const int32_t* __restrict__ grp_start,
+                                                                 const int32_t* __restrict__ n_groups,
+@@ -2669,8 +2741,65 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
+     if (blockIdx.y >= ng) return;
+     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TD, STAGE_TQ>::value);   // the trellis codebook on a cc 6.0 card, else 4 unused words
+     const uint32_t* s_grid = stage_iq_grid<TD, STAGE_TQ>(s_grid_buf, threadIdx.x, 256);
+-    __shared__ uint32_t s_hq_buf[GRP_NC * 20 * 9];
++    STRATA_SHARED_ALIGN16_U32(s_hq_buf, GRP_NC * 20 * 9);   // 16-byte aligned: NV16_SUB8's int4 copy
+     const int nb = (int) (L.n_ff / Fmt<TD>::qk), hb = (int) (L.n_ff / 32);
++    if constexpr (NV16_SUB8) {
++        // the IQ down rows of iq_sub64_on (n_ff 512: hb 16, 16 calls a row): 8 lanes a row, 32 rows a block (the launch's
++        // d_rows), the chunk's q8_1 rows staged with 16-byte copies.  row_dot_20_sub8's 16-item tree is row_dot_multi's:
++        // warp_sum's o = 16 step adds +0 (lanes 16-31 hold no call), then lane t + 8, then 4, 2, 1.
++        static_assert(SUB_DOWN && kSub64Down<TD>, "native_down_multi_kernel: NV16_SUB8 is for the IQ down types");
++        if (hb == 16 && nb * Fmt<TD>::ipb == 16) {
++            const int r = blockIdx.x * 32 + (threadIdx.x >> 3);
++            const int t = threadIdx.x & 7;
++            const bool valid_r = (r < L.n_embd);
++            const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
++            const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
++            for (int g = blockIdx.y; g < ng; g += gridDim.y) {
++                const int e0 = grp_start[g], e1 = grp_start[g + 1];
++                if (e0 >= e1) continue;
++                const uint8_t* blob = (const uint8_t*) grp_ptr[g];
++                const uint8_t* wr = blob + w_off;
++                for (int e = e0; e < e1; e += GRP_NC) {
++                    const int n = min(GRP_NC, e1 - e);
++                    const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 16);
++                    const int words = n * (16 * 9);   // <= GRP_NC * 20 * 9; a multiple of 4
++                    if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
++                    if (((uintptr_t) src & 15u) == 0 && ((uintptr_t) s_hq_buf & 15u) == 0) {
++                        const int4* src4 = reinterpret_cast<const int4*>(src);
++                        int4* dst4 = reinterpret_cast<int4*>(s_hq_buf);
++                        for (int i = threadIdx.x; i < (words >> 2); i += 256) dst4[i] = src4[i];
++                    } else {
++                        for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
++                    }
++                    iq_sync_lds();
++                    if (valid_r) {
++                        if (n == 1) {
++                            const int off1[1] = { 0 };
++                            float s1[1];
++                            row_dot_20_sub8<TD, 1, true, 16, STAGE_TQ>(wr, s_hq, off1, 1, t, s1, s_grid);
++                            if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
++                        } else if (n == 2) {
++                            const int off2[2] = { 0, 16 };
++                            float s2[2];
++                            row_dot_20_sub8<TD, 2, true, 16, STAGE_TQ>(wr, s_hq, off2, 2, t, s2, s_grid);
++                            if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = s2[t];
++                        } else if (n == 3) {
++                            const int off3[3] = { 0, 16, 32 };
++                            float s3[3];
++                            row_dot_20_sub8<TD, 3, true, 16, STAGE_TQ>(wr, s_hq, off3, 3, t, s3, s_grid);
++                            if (t < 3) out[(size_t) ent_dst[e + t] * L.n_embd + r] = s3[t];
++                        } else {
++                            const int off4[4] = { 0, 16, 32, 48 };
++                            float s4[4];
++                            row_dot_20_sub8<TD, 4, true, 16, STAGE_TQ>(wr, s_hq, off4, 4, t, s4, s_grid);
++                            if (t < 4) out[(size_t) ent_dst[e + t] * L.n_embd + r] = s4[t];
++                        }
++                    }
++                }
++            }
++            return;
++        }
++    }
+     if constexpr (SUB_DOWN && kTqType<TD> && STAGE_TQ) {
+         // cc 6.0 trellis down rows (K = 40 dots at n_ff 640, the IQ4_NL row shape): 8 lanes a row, 32 rows a chunk, and a
+         // block takes the chunks blockIdx.x, + gridDim.x, ... of one staged codebook and one staged set of activations
+@@ -3410,8 +3539,9 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* _
+ // h = silu(gate) * up is formed in the block and warp k quantizes entry k's 32 values with q8_1_store - the q8_1 block
+ // of those columns.  Every value is the separate kernels': the dots are the same calls, gate and up are the same floats
+ // (written to memory before), the product is rounded on its own as in swiglu_q8_1_entries_kernel, and q8_1_store is the
+-// same.  It saves the gate/up round trip through memory and one launch per layer.
+-template<int TG, bool STAGE_GRID>
++// same.  It saves the gate/up round trip through memory and one launch per layer.  XB = 64: the 64-call rows of
++// n_embd 2048 (row_dot2_80_sub16's 64-dot form; launch_gu_swiglu takes it where iq_sub64_gu holds).
++template<int TG, bool STAGE_GRID, int XB = 80>
+ __global__ void __launch_bounds__(512) native_gu_swiglu_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                const int32_t* __restrict__ grp_start,
+                                                                const int32_t* __restrict__ n_groups,
+@@ -3421,6 +3551,7 @@ __global__ void __launch_bounds__(512) native_gu_swiglu_kernel(const unsigned lo
+ #if defined(__HIPCC__)
+ #pragma clang fp contract(off)
+ #endif
++    static_assert(XB == 80 || (XB == 64 && kSub64Gu<TG>), "native_gu_swiglu_kernel: XB = 64 is for the IQ gate/up types");
+     const int ng = *n_groups;
+     if ((int) blockIdx.y >= ng) return;
+     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TG, STAGE_GRID>::value);
+@@ -3439,26 +3570,26 @@ __global__ void __launch_bounds__(512) native_gu_swiglu_kernel(const unsigned lo
+             const int n = min(GRP_NC, e1 - e);
+             float gv[GRP_NC], uv[GRP_NC];
+             if (n == 1) {
+-                const int off1[1] = { ent_tok[e] * 80 };
++                const int off1[1] = { ent_tok[e] * XB };
+                 float a1[1], b1[1];
+-                row_dot2_80_sub16<TG, 1, true, STAGE_GRID>(blob + g_off, blob + u_off, xq, off1, 1, t, a1, b1, s_grid);
++                row_dot2_80_sub16<TG, 1, true, STAGE_GRID, XB>(blob + g_off, blob + u_off, xq, off1, 1, t, a1, b1, s_grid);
+                 gv[0] = a1[0]; uv[0] = b1[0];
+             } else if (n == 2) {
+-                const int off2[2] = { ent_tok[e] * 80, ent_tok[e + 1] * 80 };
++                const int off2[2] = { ent_tok[e] * XB, ent_tok[e + 1] * XB };
+                 float a2[2], b2[2];
+-                row_dot2_80_sub16<TG, 2, true, STAGE_GRID>(blob + g_off, blob + u_off, xq, off2, 2, t, a2, b2, s_grid);
++                row_dot2_80_sub16<TG, 2, true, STAGE_GRID, XB>(blob + g_off, blob + u_off, xq, off2, 2, t, a2, b2, s_grid);
+ #pragma unroll
+                 for (int c = 0; c < 2; ++c) { gv[c] = a2[c]; uv[c] = b2[c]; }
+             } else if (n == 3) {
+-                const int off3[3] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80 };
++                const int off3[3] = { ent_tok[e] * XB, ent_tok[e + 1] * XB, ent_tok[e + 2] * XB };
+                 float a3[3], b3[3];
+-                row_dot2_80_sub16<TG, 3, true, STAGE_GRID>(blob + g_off, blob + u_off, xq, off3, 3, t, a3, b3, s_grid);
++                row_dot2_80_sub16<TG, 3, true, STAGE_GRID, XB>(blob + g_off, blob + u_off, xq, off3, 3, t, a3, b3, s_grid);
+ #pragma unroll
+                 for (int c = 0; c < 3; ++c) { gv[c] = a3[c]; uv[c] = b3[c]; }
+             } else {
+-                const int off4[4] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80, ent_tok[e + 3] * 80 };
++                const int off4[4] = { ent_tok[e] * XB, ent_tok[e + 1] * XB, ent_tok[e + 2] * XB, ent_tok[e + 3] * XB };
+                 float a4[4], b4[4];
+-                row_dot2_80_sub16<TG, 4, true, STAGE_GRID>(blob + g_off, blob + u_off, xq, off4, 4, t, a4, b4, s_grid);
++                row_dot2_80_sub16<TG, 4, true, STAGE_GRID, XB>(blob + g_off, blob + u_off, xq, off4, 4, t, a4, b4, s_grid);
+ #pragma unroll
+                 for (int c = 0; c < 4; ++c) { gv[c] = a4[c]; uv[c] = b4[c]; }
+             }
+@@ -4065,6 +4196,45 @@ bool tq_sub8_on() {
+     return on && g_stage_grid && !g_no_sub16_gu && !tq_stage_on();
+ #endif
+ }
++// The 16-lane gate/up rows (64 calls a row) and the 8-lane down rows (16 calls) for the IQ expert packs of n_embd 2048 /
++// expert FF 512 (ISTA-DASLab's GSQ-RCO Qwen4-35B-A3B GGUFs; kSub64Gu / kSub64Down): native_gu_multi_kernel's SUB64,
++// native_gu_swiglu_kernel's XB = 64, native_down_multi_kernel's NV16_SUB8, and in mode 7 / 8 native_gu_fused_kernel's
++// NV64_SUB16 and native_down_lds_kernel's NV16_SUB8.  The full-warp rows left the lanes of the 16-call down rows half idle;
++// the sub-warp rows add the same calls in the same tree, so the outputs are bitwise the same (iq_multi_parity).  Measured
++// on compute capability 8.6 (RTX 3060 Ti, GSQ-RCO-IQ3_XXS 256K A/B: new-code 164.4 -> 168.2 tok/s, cached-rewrite 256K
++// 262.7 -> 270.4), so on there by default and off on the cards not measured; STRATA_IQ_SUB64=1 turns it on for any CUDA
++// card, =0 off.  Never on HIP (those launches are not built there).
++bool iq_sub64_on() {
++#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
++    return false;
++#else
++    if (g_old_kernels || g_no_sub16_gu) return false;
++    static const int env = [] { const char* v = std::getenv("STRATA_IQ_SUB64"); return v != nullptr && v[0] != '\0' ? (v[0] != '0' ? 1 : 0) : -1; }();
++    if (env >= 0) return env == 1;
++    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
++    if (!per_dev[dev]) {
++        int maj = 0, mnr = 0;
++        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
++                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
++        if (!ok) cudaGetLastError();
++        per_dev[dev] = ok && maj == 8 && mnr == 6 ? 2 : 1;
++    }
++    return per_dev[dev] == 2;
++#endif
++}
++// the layer's gate/up (64 calls a row at n_embd 2048) and down (16 calls at FF 512) take those rows; launch_gu /
++// launch_gu_swiglu / launch_down and native_expert_grouped's grids test the same functions, so kernel and grid agree
++bool iq_sub64_gu(const NativeExpertLayout& L) {
++    const int t = L.gu_type;
++    return (t == 16 || t == 17 || t == 18 || t == 19 || t == 21 || t == 22 || t == 29) && L.n_embd == 2048 &&
++           gu_split(t) && gu_calls(t, L.n_embd) == 64 && iq_sub64_on();
++}
++bool iq_sub64_d(const NativeExpertLayout& L) {
++    const int t = L.d_type;
++    return (t == 16 || t == 17 || t == 18 || t == 21 || t == 22) && L.n_ff == 512 && L.n_embd % 32 == 0 && iq_sub64_on();
++}
+ // row chunks per block of the staged trellis gate/up and down kernels (STRATA_TQ_ROWCH, default 4)
+ int tq_row_chunks() {
+     static const int n = [] {
+@@ -4850,6 +5020,18 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
+     // the sub-16 rows (row_dot_80_sub16) assume 80 dots per row: (n_embd / qk) * ipb == 80. The APR trellis types
+     // (qk 128, ipb 8: 160 dots at n_embd 2560) take the full-warp multi kernel, as before the sub-16 kernels.
+     const bool g_no_sub16_gu = ::strata::kernels::g_no_sub16_gu || (L.n_embd / Fmt<TG>::qk) * Fmt<TG>::ipb != 80;
++#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
++    // iq_sub64_on: the 64-call rows (n_embd 2048) as 16-lane rows too; the grid has 16 rows a block (gu_sub16_rows)
++    if constexpr (kSub64Gu<TG> && kStageIqGrid<TG>) {
++        if (!g_old_kernels && iq_sub64_gu(L)) {
++            if (!g_stage_grid || ((TG == 18 || TG == 21) && !stage_tables_on()))
++                native_gu_multi_kernel<TG, false, true, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
++            else
++                native_gu_multi_kernel<TG, true, true, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
++            return;
++        }
++    }
++#endif
+     if constexpr (!kSplit<TG>) native_gu_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+     else if (g_old_kernels || split_off<TG>()) native_gu_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+     else if constexpr (kStageIqGrid<TG>) {
+@@ -4906,14 +5088,25 @@ bool launch_gu_swiglu(const NativeExpertLayout& L, int64_t gy, cudaStream_t s, c
+     if constexpr (!kSplit<TG>) {
+         return false;
+     } else {
+-        if (g_old_kernels || split_off<TG>() || g_no_sub16_gu || L.had_block != 0 || L.n_embd != 2560 || L.n_ff % 32 != 0 || L.n_ff <= 0) return false;
++        if (g_old_kernels || split_off<TG>() || g_no_sub16_gu || L.had_block != 0 || L.n_ff % 32 != 0 || L.n_ff <= 0) return false;
++        const dim3 grid((unsigned) (L.n_ff / 32), (unsigned) gy);
++        bool stage = false;
++        if constexpr (kStageIqGrid<TG>) stage = g_stage_grid && !((TG == 18 || TG == 21) && !stage_tables_on()) && !(kTqType<TG> && !tq_stage_on());
++#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
++        // iq_sub64_on: the 64-call rows of n_embd 2048 (the same 32-column blocks, row_dot2_80_sub16's 64-dot form)
++        if constexpr (kSub64Gu<TG> && kStageIqGrid<TG>) {
++            if (iq_sub64_gu(L)) {
++                if (stage) native_gu_swiglu_kernel<TG, true, 64><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
++                else native_gu_swiglu_kernel<TG, false, 64><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
++                return true;
++            }
++        }
++#endif
++        if (L.n_embd != 2560) return false;
+         // the 16-lane rows assume 80 dots a row (as launch_gu): the 256-value K-quants and the APR trellis types (TQ2_T /
+         // TQK6 gate/up: qk 128, ipb 8) have 160 at n_embd 2560 and take launch_gu's full-warp multi kernel.  Gyro-S (TQK6
+         // gate/up) went through here on every 12.0 card from 147-verify on: half of each gate/up row, looping answers.
+         if ((L.n_embd / Fmt<TG>::qk) * Fmt<TG>::ipb != 80) return false;
+-        const dim3 grid((unsigned) (L.n_ff / 32), (unsigned) gy);
+-        bool stage = false;
+-        if constexpr (kStageIqGrid<TG>) stage = g_stage_grid && !((TG == 18 || TG == 21) && !stage_tables_on()) && !(kTqType<TG> && !tq_stage_on());
+         if constexpr (kStageIqGrid<TG>) {
+             if (stage) native_gu_swiglu_kernel<TG, true><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+             else native_gu_swiglu_kernel<TG, false><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+@@ -4937,6 +5130,18 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
+         }
+         else native_down_multi_kernel<TD, true, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+     }
++#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
++    else if constexpr (kSub64Down<TD>) {   // iq_sub64_on: the 16-call rows (FF 512) as 8-lane rows; the grid has 32 rows a block
++        if (iq_sub64_d(L)) {
++            if (g_stage_grid && !((TD == 18 || TD == 21) && !stage_tables_on()))
++                native_down_multi_kernel<TD, true, true, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++            else
++                native_down_multi_kernel<TD, true, false, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++        }
++        else if (g_no_sub16_gu) native_down_multi_kernel<TD, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++        else native_down_multi_kernel<TD, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++    }
++#endif
+     else if (g_no_sub16_gu) native_down_multi_kernel<TD, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+     else native_down_multi_kernel<TD, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+ }
+@@ -6692,7 +6897,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
+     constexpr bool kStageSplit = (TD == 16 || TD == 17 || TD == 18 || TD == 21 || TD == 22);
+     constexpr int kGridN = (TD == 22) ? 2048 : (TD == 17 || TD == 21) ? 1024 : (TD == 16 || TD == 18) ? 512 : 1;
+     __shared__ uint32_t sgrid[kGridN];
+-    extern __shared__ int sh_raw[];   // LDS_NT entries x hb blocks of q8_1
++    extern __shared__ __align__(16) int sh_raw[];   // LDS_NT entries x hb blocks of q8_1 (16-byte aligned: NV16_SUB8's int4 copy)
+     const int g = blockIdx.y;
+     if (g >= *n_groups) return;
+     const int e0 = grp_start[g], e1 = grp_start[g + 1];
+@@ -6723,7 +6928,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
+     constexpr bool kCanSub8 = kDownSplit && (TD != 8);
+     constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20);
+     const bool use_sub8 = NT == 256 && kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24 ||
+-                                     (NV16_SUB8 && TD == 40 && n_items == 16));
++                                     (NV16_SUB8 && (TD == 40 || kStageSplit) && n_items == 16));
+     const bool use_sub16 = NT == 256 && kCanSub16 && !use_sub8 &&
+                            (n_items == 80 || n_items == 16 || n_items == 48 || (HALO_SUB512 && (n_items == 32 || n_items == 64)));
+     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
+@@ -6731,7 +6936,19 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
+         __syncthreads();
+         {
+             const int* src = (const int*) (hq + (size_t) c0 * hb);   // the chunk's entries are contiguous
+-            for (int i = tid; i < cn * hb * 9; i += NT) sh_raw[i] = src[i];
++            const int words = cn * hb * 9;
++            if constexpr (NV16_SUB8 && kStageSplit) {   // (NVFP4's NV16_SUB8 keeps its word copy)
++                // 16-byte copies where both ends allow them (sh_raw is declared 16-byte aligned; the source is checked)
++                if ((words & 3) == 0 && ((uintptr_t) src & 15u) == 0 && ((uintptr_t) sh_raw & 15u) == 0) {
++                    const int4* src4 = (const int4*) src;
++                    int4* dst4 = (int4*) sh_raw;
++                    for (int i = tid; i < (words >> 2); i += NT) dst4[i] = src4[i];
++                } else {
++                    for (int i = tid; i < words; i += NT) sh_raw[i] = src[i];
++                }
++            } else {
++                for (int i = tid; i < words; i += NT) sh_raw[i] = src[i];
++            }
+         }
+         __syncthreads();
+         if constexpr (kCanSub8) if (use_sub8) {
+@@ -6745,6 +6962,20 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
+                 auto pass8 = [&](auto ntc) {
+                     constexpr int NTC = decltype(ntc)::value;
+                     float s[NTC];
++                    if constexpr (NV16_SUB8 && kStageSplit) {   // the IQ down rows of iq_sub64_on (n_ff 512: 16 items)
++                        if (n_items == 16) {
++                            int off[NTC];
++#pragma unroll
++                            for (int j = 0; j < NTC; ++j) off[j] = j * hb;
++                            row_dot_20_sub8<TD, NTC, true, 16, kStageSplit>(w, sh, off, NTC, slane, s, sgrid);
++                            if (slane == 0) {
++#pragma unroll
++                                for (int j = 0; j < NTC; ++j)
++                                    out[(size_t) ent_dst[c0 + j] * L.n_embd + r] = s[j];
++                            }
++                            return;
++                        }
++                    }
+                     if constexpr (kSplit<TD> && (TD == 20)) {
+                         if (n_items == 40) {
+                             int off[NTC];
+@@ -6964,8 +7195,9 @@ __device__ __forceinline__ float rdna23_swiglu_prod(float gg, float uu) {
+ #endif
+ }
+ 
+-// SKIP_HOT / NV64_SUB16: the NVIDIA paths of owner/gpu-rtxpro6000; SUB16_64: the STRATA_RDNA23 path of owner/gpu-rdna23
+-// (only the rdna23_active() launch sets it). Never both in one instantiation.
++// SKIP_HOT / NV64_SUB16: the NVIDIA paths of owner/gpu-rtxpro6000 (NV64_SUB16 also takes the IQ gate/up types' 64-call
++// rows where iq_sub64_on holds); SUB16_64: the STRATA_RDNA23 path of owner/gpu-rdna23 (only the rdna23_active() launch
++// sets it). Never both in one instantiation.
+ template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 gate-up only): the same rows over 16 warps, bit-identical
+ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long long* grp_ptr_,
+                                                               const int32_t* grp_start_,
+@@ -6989,7 +7221,9 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
+     constexpr int kGridN = kHasGrid ? (TG == 22 ? 2048 : (TG == 17 || TG == 21) ? 1024 : 512) : 1;
+     __shared__ uint32_t sgrid[kGridN];
+     __shared__ float res[LDS_NT][64];
+-    extern __shared__ int sx_raw[];
++    // 16-byte aligned for NV64_SUB16's int4 copy; its own name, as native_gu_lds_kernel declares sx_raw without the alignment
++    extern __shared__ __align__(16) int sx_raw16[];
++    int* const sx_raw = sx_raw16;
+     const int g = blockIdx.y;
+     if (g >= *n_groups) return;
+     const int e0 = grp_start[g], e1 = grp_start[g + 1];
+@@ -7025,11 +7259,23 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
+         __syncthreads();
+         for (int j = 0; j < cn; ++j) {
+             const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
+-            for (int i = tid; i < xb * 9; i += NT) sx_raw[j * xb * 9 + i] = src[i];
++            int* dst = sx_raw + j * xb * 9;
++            if constexpr (NV64_SUB16 && TG != 40) {
++                // 16-byte copies where both ends allow them (the destination row too: xb * 9 words a row)
++                if ((xb & 3) == 0 && ((uintptr_t) src & 15u) == 0 && ((uintptr_t) dst & 15u) == 0) {
++                    const int4* src4 = (const int4*) src;
++                    int4* dst4 = (int4*) dst;
++                    for (int i = tid; i < (xb * 9) >> 2; i += NT) dst4[i] = src4[i];
++                } else {
++                    for (int i = tid; i < xb * 9; i += NT) dst[i] = src[i];
++                }
++            } else {
++                for (int i = tid; i < xb * 9; i += NT) dst[i] = src[i];
++            }
+         }
+         __syncthreads();
+         const int kitems = nb * F::ipb;
+-        if (NT == 256 && kSplit<TG> && (kitems == 80 || (NV64_SUB16 && TG == 40 && kitems == 64) || (SUB16_64 && (kitems == 64 || kitems == 128)))) {
++        if (NT == 256 && kSplit<TG> && (kitems == 80 || (NV64_SUB16 && (TG == 40 || kSub64Gu<TG>) && kitems == 64) || (SUB16_64 && (kitems == 64 || kitems == 128)))) {
+             // 16-lane sub-warp dual-row (gate+up pair): 16 pairs/pass x 2 passes = 64 rows, 100% active lanes (0 idle
+             // lanes on k=64..79), halves shared activation reads, bitwise identical addition tree to warp_sum!
+             const int sub = tid >> 4;
+@@ -7052,6 +7298,9 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
+                         } else if (kitems == 80) {
+                             row_dot2_80_sub16<TG, NTC, true, kStageSplit>(w0, w1, sx, off, NTC, t16, s0, s1,
+                                                                           (const uint32_t*) sgrid);
++                        } else if constexpr (NV64_SUB16) {   // kSub64Gu<TG>, kitems == 64 (the branch's test)
++                            row_dot2_64_sub16<TG, NTC, true, kStageSplit>(w0, w1, sx, off, NTC, t16, s0, s1,
++                                                                          (const uint32_t*) sgrid);
+                         } else if constexpr (SUB16_64) {
+                             if (kitems == 64) {
+                                 row_dot2_64_sub16<TG, NTC, true, kStageSplit>(w0, w1, sx, off, NTC, t16, s0, s1,
+@@ -7405,6 +7654,39 @@ bool native_expert_i8_put_record(void* dst, const void* src, size_t bytes, void*
+     return cudaGetLastError() == cudaSuccess;
+ }
+ 
++// the current device is sm_86 and runs tile 6 from sm_80+ code (compute_75 PTX holds a trap in its place)
++bool i8t_sm86() {
++#ifndef I8T_BUILT   // (i8_expert.cuh: the q4_lite CUDA build only)
++    return false;
++#else
++    static strata::core::PerDeviceFlag<> yes;
++    int dev = -1;
++    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
++    return yes.get(dev, [](int d) {
++        int major = 0, minor = 0;
++        cudaFuncAttributes fa{};
++        const auto ok = [](cudaError_t e) { if (e != cudaSuccess) cudaGetLastError(); return e == cudaSuccess; };   // (clears a failed query's own error only)
++        return ok(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d)) &&
++               ok(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d)) &&
++               strata::kernels::i8t_card(major, minor, strata::cc_of(major, minor)) &&
++               ok(cudaFuncGetAttributes(&fa, i8t_kernel<12, false>)) && fa.ptxVersion >= 80;
++    });
++#endif
++}
++// Does tile 6 (i8t_ampere.cuh; bit-identical output) take this launch?  STRATA_I8_MMA=1 only (i8_expert_rule.hpp); unset: no device probe, the stock tiles.
++bool i8t_pick(const NativeExpertLayout& L, int tm_req, int64_t avg) {
++    const bool on = strata::kernels::i8t_switch_on(std::getenv("STRATA_I8_MMA"));
++    if (!on) return false;
++    const bool allowed = strata::kernels::i8t_allowed(i8t_sm86(), L.gu_type, L.d_type, L.n_embd, L.n_ff, strata::core::q4_opt_enabled());
++    if (!allowed) {   // asked for outside its measured configuration: the stock tile, said once
++        static std::atomic<bool> said_no{false};
++        if (!said_no.exchange(true))
++            std::fprintf(stderr, "strata i8: tile 6 runs only in its measured configuration (sm_86, the measured expert format pairs at 2048 x 512, the q4_lite build with "
++                                 "sm_80+ code and STRATA_Q4_OPT on); here gate/up %d, down %d at %lld x %lld take the stock tile\n", L.gu_type, L.d_type, (long long) L.n_embd, (long long) L.n_ff);
++    }
++    return strata::kernels::i8t_takes(on, allowed, tm_req, avg);
++}
++
+ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                       const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
+                       void* scratch, float* out, void* stream) {
+@@ -7437,9 +7719,11 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
+     const bool h_ok = vo.on && i8h_type(L.gu_type) && i8h_type(L.d_type) && L.n_ff % 32 == 0 && L.n_embd % 64 == 0;
+ #endif
+     if (tm == 5 && !h_ok) tm = 4;
++    const bool t6 = i8t_pick(L, tm_set ? tm : 0, avg);
+     const bool rdna23_t8 = strata::core::rdna23_active() && b_ok &&
+                            i8_smem_bytes(L.gu_type, L.d_type, 8) <= i8_smem_limit();
+     if (tm != 5) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && ((i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type)) || rdna23_t8) ? 8 : 4;
++    if (t6) tm = 6;
+     // Volta (i8_expert_rule.hpp, i8_tile_two_blocks): the big-grid formats read their grid from global memory, and the pick is lowered to the largest tile that keeps two blocks
+     // per multiprocessor (a tile set by STRATA_I8_TM is kept; STRATA_I8_SM70=0 turns both off)
+     bool gg = vo.on && i8_gg_type(L.gu_type);
+@@ -7450,7 +7734,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
+     const auto fitting_tile = [&](bool global_grid) {
+         int t = tm;
+         while (t > 2 && i8_smem_bytes(L.gu_type, L.d_type, t, global_grid) > smem_limit)
+-            t = t == 8 || t == 5 ? 4 : t - 1;
++            t = t == 8 || t == 5 || t == 6 ? 4 : t - 1;
+         return t;
+     };
+     const int stock_tile = fitting_tile(gg);
+@@ -7466,7 +7750,11 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
+     } else {
+         tm = stock_tile;
+     }
+-    const int bm = tm == 8 ? 128 : tm == 5 ? 64 : 16 * tm;
++    const int bm = tm == 8 ? 128 : tm == 5 || tm == 6 ? 64 : 16 * tm;
++    if (tm == 6) {   // once per process: the log names the form (the gates read it)
++        static std::atomic<bool> said{false};
++        if (!said.exchange(true)) std::fprintf(stderr, "strata i8: prompt experts on the int8 tensor-core form (tile 6; bit-identical to the dp4a tiles)\n");
++    }
+     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
+     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
+              cap_entries / bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), gg};   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0
+@@ -7578,8 +7866,11 @@ bool native_expert_sh9_supported(int gu_type, int d_type, int64_t n_embd, int64_
+         }
+     }
+     if (dev_cc < 75) return false;   // kernel bodies are guarded for __CUDA_ARCH__ >= 750 (Pascal/Volta safe)
+-    return n_embd == 2048 && n_ff == 512 && moe_sh9_type_ok(gu_type) && moe_sh9_type_ok(d_type) &&
+-           !g_grouped_v1 && exp_mode() == 8 && gu_nt512() && g_exp_phase == 0;
++    // UD-IQ4_XS (IQ4_XS gate/up, Q4_K down): sm_86 only, and no card takes it by default (STRATA_MOE_SH9=1).  Its routed
++    // kernels have 8 warps a block there; the 16-warp blocks here give the same bits (native_grouped_parity).
++    const bool iq4_xs_86 = dev_cc == 86 && gu_type == 23 && d_type == 12 && strata::core::q4_opt_enabled();
++    return n_embd == 2048 && n_ff == 512 && (iq4_xs_86 || (moe_sh9_type_ok(gu_type) && moe_sh9_type_ok(d_type) && gu_nt512())) &&
++           !g_grouped_v1 && exp_mode() == 8 && g_exp_phase == 0;
+ #else
+     (void) gu_type; (void) d_type; (void) n_embd; (void) n_ff;
+     return false;
+@@ -7611,6 +7902,7 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long
+     switch (L.gu_type) {
+         case 8:  launch_pdl(native_gu_fused_sh9_kernel<8>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
+         case 12: launch_pdl(native_gu_fused_sh9_kernel<12>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
++        case 23: launch_pdl(native_gu_fused_sh9_kernel<23>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;   // IQ4_XS
+         case 13: launch_pdl(native_gu_fused_sh9_kernel<13>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
+ #ifdef STRATA_Q6K_EXPERTS
+         case 14: launch_pdl(native_gu_fused_sh9_kernel<14>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
+@@ -7775,9 +8067,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+     // ONE pass over blockIdx.x, so a 16-row grid there computed only rows 0 .. n_ff - 1 (the gate) and never the up rows.
+     // That was the case of Q8_0 gate/up (320 calls at 2560; UD-Q6_K_XL layer 2, the rt-q8 drafter) with STRATA_KQ_SPLIT=1;
+     // the old test (qk != 128, not Q4_K / Q5_K) gives the same 16 / 8 as this one for every other split type (IQ*, Q2_0,
+-    // NVFP4: 80 calls; Q4_K / Q5_K / APR trellis: 160).
+-    const bool gu_sub16_rows = !g_old_kernels && !g_no_sub16_gu && L.n_embd == 2560 && gu_split(L.gu_type) &&
+-                               gu_calls(L.gu_type, L.n_embd) == 80;
++    // NVFP4: 80 calls; Q4_K / Q5_K / APR trellis: 160).  iq_sub64_gu: the IQ types' 64-call rows at n_embd 2048, where
++    // launch_gu takes native_gu_multi_kernel's SUB64 rows (16 a block as well).
++    const bool gu_sub16_rows = !g_old_kernels && !g_no_sub16_gu && gu_split(L.gu_type) &&
++                               ((L.n_embd == 2560 && gu_calls(L.gu_type, L.n_embd) == 80) || iq_sub64_gu(L));
+     const int gu_rows = gu_sub16_rows ? 16 : GU_ROWS;
+     const dim3 ggu((unsigned) ((2 * L.n_ff + gu_rows - 1) / gu_rows), (unsigned) gy);
+ #if STRATA_EXP_LAYOUTS
+@@ -7857,7 +8150,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+             case 42: native_gu_fused_kernel<42, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+             default: native_gu_fused_kernel<22, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+         }
+-        } else
++        } else {
++#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
++        // iq_sub64_on: the IQ gate/up types' 64-call rows (n_embd 2048) as 16-lane row pairs (NV64_SUB16)
++        const bool sub64 = iq_sub64_gu(L);
++#define STRATA_GU_FUSED_IQ(T) \
++    if (sub64) launch_pdl(native_gu_fused_kernel<T, 256, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); \
++    else STRATA_GU_FUSED_PDL(T)
++#else
++#define STRATA_GU_FUSED_IQ(T) STRATA_GU_FUSED_PDL(T)
++#endif
+         switch (L.gu_type) {
+             case 8:  STRATA_GU_FUSED_PDL(8); break;
+             case 10: STRATA_GU_FUSED_PDL(10); break;
+@@ -7867,14 +8169,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+ #ifdef STRATA_Q6K_EXPERTS
+             case 14: STRATA_GU_FUSED_PDL(14); break;
+ #endif
+-            case 16: STRATA_GU_FUSED_PDL(16); break;
+-            case 17: STRATA_GU_FUSED_PDL(17); break;
+-            case 18: STRATA_GU_FUSED_PDL(18); break;
+-            case 19: STRATA_GU_FUSED_PDL(19); break;
++            case 16: STRATA_GU_FUSED_IQ(16); break;
++            case 17: STRATA_GU_FUSED_IQ(17); break;
++            case 18: STRATA_GU_FUSED_IQ(18); break;
++            case 19: STRATA_GU_FUSED_IQ(19); break;
+             case 20: STRATA_GU_FUSED_PDL(20); break;
+-            case 21: STRATA_GU_FUSED_PDL(21); break;
++            case 21: STRATA_GU_FUSED_IQ(21); break;
+             case 23: STRATA_GU_FUSED_PDL(23); break;
+-            case 29: STRATA_GU_FUSED_PDL(29); break;
++            case 29: STRATA_GU_FUSED_IQ(29); break;
+             case 40: {
+ #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+                 static const bool sub16 = [] { const char* v = std::getenv("STRATA_NVFP4_GU_SUB16"); return !v || v[0] != '0'; }();
+@@ -7886,7 +8188,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+                 break;
+             }
+             case 42: STRATA_GU_FUSED_PDL(42); break;
+-            default: STRATA_GU_FUSED_PDL(22); break;
++            default: STRATA_GU_FUSED_IQ(22); break;
++        }
++#undef STRATA_GU_FUSED_IQ
+         }
+ #undef STRATA_GU_FUSED_PDL_512
+ #undef STRATA_GU_FUSED_PDL
+@@ -7993,7 +8297,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+     }
+     if (g_exp_phase == 1) return;
+     const bool tq_sub8 = (L.d_type == 144 || L.d_type == 146) && !g_old_kernels && !g_no_sub16_gu && L.n_ff == 640 && (tq_stage_on() || tq_sub8_on());   // the trellis down rows as 8-lane rows
+-    const int d_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
++    // iq_sub64_d: the IQ types' 16-call down rows at FF 512 as 8-lane rows (launch_down's NV16_SUB8 kernel), 32 a block
++    const int d_rows = iq_sub64_d(L) ? 32 :
++                       (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
+     const int tq_ch = tq_sub8 ? tq_row_chunks() : 1;   // the staged trellis down kernel takes this many 32-row chunks a block
+     const dim3 gd((unsigned) (((L.n_embd + d_rows - 1) / d_rows + tq_ch - 1) / tq_ch), (unsigned) gy);
+ #if STRATA_DOWN_WS_BUILT
+@@ -8056,6 +8362,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+             }
+         } else {
+         const int halo_sub512 = strata::core::halo_q4_fast() ? 1 : 0;
++#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
++        // iq_sub64_on: the IQ down types' 16-call rows (FF 512) as 8-lane rows (NV16_SUB8; the same 64-row blocks)
++        const bool sub64 = iq_sub64_d(L);
++#define STRATA_DOWN_LDS_IQ(T) \
++    if (sub64) launch_pdl(native_down_lds_kernel<T, 256, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); \
++    else STRATA_DOWN_LDS_PDL(T)
++#else
++#define STRATA_DOWN_LDS_IQ(T) STRATA_DOWN_LDS_PDL(T)
++#endif
+         switch (L.d_type) {
+             case 8:  if (halo_sub512) STRATA_DOWN_LDS_PDL_H(8); else STRATA_DOWN_LDS_PDL(8); break;
+             case 10: STRATA_DOWN_LDS_PDL(10); break;
+@@ -8065,12 +8380,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+ #ifdef STRATA_Q6K_EXPERTS
+             case 14: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(14); else STRATA_DOWN_LDS_PDL(14); break;
+ #endif
+-            case 16: STRATA_DOWN_LDS_PDL(16); break;
+-            case 17: STRATA_DOWN_LDS_PDL(17); break;
+-            case 18: STRATA_DOWN_LDS_PDL(18); break;
++            case 16: STRATA_DOWN_LDS_IQ(16); break;
++            case 17: STRATA_DOWN_LDS_IQ(17); break;
++            case 18: STRATA_DOWN_LDS_IQ(18); break;
+             case 20: STRATA_DOWN_LDS_PDL(20); break;
+-            case 21: STRATA_DOWN_LDS_PDL(21); break;
+-            case 22: STRATA_DOWN_LDS_PDL(22); break;
++            case 21: STRATA_DOWN_LDS_IQ(21); break;
++            case 22: STRATA_DOWN_LDS_IQ(22); break;
+             case 23: STRATA_DOWN_LDS_PDL(23); break;
+             case 40: {
+ #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+@@ -8084,6 +8399,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+             }
+             default: STRATA_DOWN_LDS_PDL(42); break;
+         }
++#undef STRATA_DOWN_LDS_IQ
+         }
+ #undef STRATA_DOWN_LDS_PDL_512
+ #undef STRATA_DOWN_LDS_PDL_H
+diff --git a/engine/src/kernels/cuda/native_mmvq.cu b/engine/src/kernels/cuda/native_mmvq.cu
+index 9b8b313a5..a23c9dfda 100644
+--- a/engine/src/kernels/cuda/native_mmvq.cu
++++ b/engine/src/kernels/cuda/native_mmvq.cu
+@@ -37,6 +37,7 @@
+ #include "strata/core/defaults_026.hpp"
+ #include "strata/core/rdna23_opt.hpp"
+ #include "strata/core/halo_q4.hpp"
++#include "strata/core/q4_opt.hpp"
+ #include "s26_tsum.cuh"
+ #if !defined(__HIPCC__)
+ #include "q8_1_il.cuh"
+@@ -47,6 +48,7 @@
+ #include <cuda_runtime.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
+@@ -1628,7 +1630,7 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
+ }
+ 
+ #if !defined(__HIPCC__)
+-// ---- STRATA_Q8_V70=1 (opt-in, Volta sm_70 only): the dense Q8_0 GEMV of 2..4 columns with its block loop unrolled.
++// ---- STRATA_Q8_V70=1 (opt-in, sm_70, and sm_86 in the q4_lite build): the dense Q8_0 GEMV of 2..4 columns with its block loop unrolled.
+ // The default multi-column kernel (native_mmvq_multi_kernel<SmallTraits<Q80Block, 8>, NCOLS, WARPS, 2>) walks a row's
+ // blocks in a loop whose trip count is only known at run time, so a thread has one block of weights in flight at a time;
+ // with the 34-byte blocks (16-bit loads) a V100 reads Flash-Next's 6144 -> 2560 projections (ssm_out, attn_output) at
+@@ -1637,20 +1639,37 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
+ // 32 it, the same two ints), adds F::apply's values in the same order per (column, row), and the cross-warp sum and xor
+ // tree are the default's, so every output is bitwise the default kernel's (and so a single-column call's).
+ // Taken for 2..4 columns, n_in a multiple of 1024 (2..8 x 1024) and an even n_out, not with STRATA_TSUM (another
+-// reduction; STRATA_B6_MMVQ_ROWS has no Q8_0 kernel, b6_launch declines it first).  Device code for sm_70 only (an
+-// empty kernel elsewhere, never launched: q8_v70_on asks for compute capability 7.0).
+-template<typename F, int NCOLS, int NIT>
++// reduction; STRATA_B6_MMVQ_ROWS has no Q8_0 kernel, b6_launch declines it first).  Device code for sm_70 and sm_86 only
++// (an empty kernel elsewhere, never launched: q8_v70_on asks for compute capability 7.0 or 8.6 and device code compiled
++// from that architecture).
++//
++// sm_86 (RTX 3090) with the Qwen4 path (q4_opt_enabled) takes it with STRATA_Q8_V70=1: the Qwen4-35B-A3B
++// UD-IQ4_XS Q8_0 projections at 2-4 columns run 0.3-3.2 us a call faster (attn_q 2048 -> 8192 T4 26.3 -> 23.1 us, shexp
++// 2048 -> 512 T4 5.3 -> 4.0), MTP decode +1.1-1.3%.  PAIR: blocks n_out / 2.. compute the same rows of w2 into y2, as
++// native_mmvq_pair's kernel (each row's sums are its own, so a row's bits do not depend on the pairing or rows a block).
++template<typename F, int NCOLS, int NIT, bool PAIR = false>
+ __launch_bounds__(WARPS * WARP, 4)
+-__global__ void q8_v70_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y,
+-                              int n_in, int n_out) {
++__global__ void q8_v70_kernel(const typename F::Block* __restrict__ w_, const Q81Block* __restrict__ x, float* __restrict__ y_,
++                              int n_in, int n_out, const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr) {
+     static_assert(F::BPI == 32 && F::T == 4, "the Q8_0 traits' thread layout");
+     static_assert(NCOLS >= 2 && NCOLS <= 4 && NIT >= 2 && NIT <= 8, "q8_v70_launch's instantiations");
+-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700
+-    (void) w; (void) x; (void) y; (void) n_in; (void) n_out;
++#if defined(STRATA_Q4_OPT)
++#define STRATA_Q8_V70_86 1
++#else
++#define STRATA_Q8_V70_86 0
++#endif
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700 && !(STRATA_Q8_V70_86 && __CUDA_ARCH__ == 860)
++    (void) w_; (void) x; (void) y_; (void) n_in; (void) n_out; (void) w2; (void) y2;
+ #else
+     constexpr int ROWS = 2;
++    const typename F::Block* w = w_;
++    float* y = y_;
++    int bxi = int(blockIdx.x);
++    if constexpr (PAIR) {
++        if (bxi >= n_out / ROWS) { bxi -= n_out / ROWS; w = w2; y = y2; }
++    }
+     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+-    const int row0 = ROWS * int(blockIdx.x);
++    const int row0 = ROWS * bxi;
+     const int blocks_per_row = n_in / F::DIV;
+     const int x_stride = n_in / Q8K;
+     const int kqs = F::kqs(tid);
+@@ -1690,22 +1709,38 @@ __global__ void q8_v70_kernel(const typename F::Block* __restrict__ w, const Q81
+     }
+ #endif
+ }
++int g_q8v_force = -1;   // native_mmvq_set_q8_unroll (tests): 0 / 1 forces the unrolled Q8_0 kernel off / on (its shapes only)
+ bool q8_v70_on() {
++    // STRATA_Q8_V70=1 (opt-in): Volta (sm_70), and sm_86 with the Qwen4 path (the measured configuration)
+     static const bool env = [] { const char* v = std::getenv("STRATA_Q8_V70"); return v != nullptr && std::atoi(v) != 0; }();
+-    if (!env) return false;
+-    static int per_dev[16];   // 0 unknown, 1 no, 2 yes
++    if (g_q8v_force == 0 || (g_q8v_force < 0 && !env)) return false;
++    static std::atomic<int> cap[16];   // the cards whose device code has the kernel: 0 unknown, 1 none, 2 sm_70, 3 sm_86
+     int dev = 0;
+     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { cudaGetLastError(); return false; }
+-    if (!per_dev[dev]) {
++    int c = cap[dev].load(std::memory_order_relaxed);
++    if (c == 0) {
+         int maj = 0, mnr = 0;
+         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+         if (!ok) cudaGetLastError();
+-        per_dev[dev] = ok && maj == 7 && mnr == 0 ? 2 : 1;
+-        if (per_dev[dev] == 2) std::fprintf(stderr, "strata: STRATA_Q8_V70=1: the unrolled Q8_0 GEMV for 2-4 columns on CUDA%d "
+-                                                    "(bitwise the default kernel)\n", dev);
++        c = !ok ? 1 : (maj == 7 && mnr == 0) ? 2 : (STRATA_Q8_V70_86 && maj == 8 && mnr == 6) ? 3 : 1;
++        if (c != 1) {   // the body is compiled for sm_70 / sm_86 only: the code this card runs must come from that
++            // architecture (an sm_80 cubin or compute_80 PTX on a 3090 holds the empty body); ptxVersion is the virtual
++            // architecture the card's code was compiled from (binaryVersion would read 86 after a compute_80 JIT)
++            cudaFuncAttributes fa{};
++            if (cudaFuncGetAttributes(&fa, q8_v70_kernel<SmallTraits<Q80Block, 8>, 2, 2>) != cudaSuccess) {
++                cudaGetLastError();
++                c = 1;
++            } else if (fa.ptxVersion != maj * 10 + mnr) {
++                c = 1;
++            }
++        }
++        cap[dev].store(c, std::memory_order_relaxed);   // once, with the final answer
++        if (c == 2 && env) std::fprintf(stderr, "strata: STRATA_Q8_V70=1: the unrolled Q8_0 GEMV for 2-4 columns on CUDA%d "
++                                                            "(bitwise the default kernel)\n", dev);
+     }
+-    return per_dev[dev] == 2;
++    if (c == 1) return false;
++    return g_q8v_force == 1 || c == 2 || strata::core::q4_opt_enabled();   // the tests; Volta; sm_86
+ }
+ template<typename F, int NCOLS>
+ bool q8_v70_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
+@@ -1730,6 +1765,17 @@ bool q8_v70_launch(const typename F::Block* w, const Q81Block* x, float* y, int
+         return true;
+     }
+ }
++// native_mmvq_pair's form: two Q8_0 matrices of one shape on one input (n_in 2048, the Qwen4-35B-A3B width, 2-4 columns)
++template<int NCOLS>
++bool q8_v70_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x, float* y1, float* y2, int n_in, int n_out,
++                        cudaStream_t s) {
++    using F = SmallTraits<Q80Block, 8>;
++    // sm_86 only: Volta's STRATA_Q8_V70=1 opt-in keeps the pair call on q8_0_pair_launch, as before the pair form
++    if (s26_tsum_on() || n_out % 2 != 0 || n_in != 2048 || !q8_v70_on() || dev_class() != 2) return false;
++    const dim3 threads(WARP, WARPS), blocks{unsigned(n_out)};   // n_out / 2 blocks a matrix
++    q8_v70_kernel<F, NCOLS, 2, true><<<blocks, threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
++    return true;
++}
+ #endif
+ template<typename F, int NCOLS>
+ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
+@@ -1737,7 +1783,7 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
+     const auto* x = static_cast<const Q81Block*>(x_q8_1);
+     if (b6_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_B6_MMVQ_ROWS
+ #if !defined(__HIPCC__)
+-    if (q8_v70_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_Q8_V70 (Volta)
++    if (q8_v70_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_Q8_V70
+ #endif
+     if (!g_multi_exact) {
+         constexpr int NW = NCOLS <= 4 ? 4 : 2;
+@@ -2411,12 +2457,17 @@ int il_pf_env() {
+ }
+ int il_pf_table(int type, int ncols, int n_out);   // per-arch table below: pf << 4 | rows, 0 = today's kernel and table
+ bool il_pf_default_on(int type, int ncols);
++int il_pf_86_q4(int type, int ncols, int n_out);   // the sm_86 Qwen4 cells below (STRATA_MMVQ_IL_86Q=1)
+ // the variant of one launch (g_il_pf, else STRATA_MMVQ_IL_PF: 0 today's kernel, 1 the measured table, 2-6 that variant
+ // for every type and shape; unset takes the card's default table where enabled), and with the table its rows a warp
+ int il_pf_for(int type, int ncols, int n_out, int* rows) {
+     *rows = 0;
+     if (g_il_pf >= 0) return g_il_pf;
+     const int env = il_pf_env();
++    if (const int t = il_pf_86_q4(type, ncols, n_out); t != 0) {   // 0 on every other card and shape: the rules below
++        *rows = t & 15;
++        return t >> 4;
++    }
+     if (env >= 0) {
+         if (env != 1) return env;
+     } else if (!il_pf_default_on(type, ncols)) {
+@@ -3748,6 +3799,14 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
+     const auto* b = static_cast<const Q80Block*>(w2);
+     const auto* x = static_cast<const Q81Block*>(x_q8_1);
+     const auto s = static_cast<cudaStream_t>(stream);
++#if !defined(__HIPCC__)
++    switch (ncols) {   // the unrolled kernel (q8_v70_on; sm_86 only), bitwise this one
++        case 2: if (q8_v70_pair_launch<2>(a, b, x, y1, y2, n_in, n_out, s)) { launch_check(); return true; } break;
++        case 3: if (q8_v70_pair_launch<3>(a, b, x, y1, y2, n_in, n_out, s)) { launch_check(); return true; } break;
++        case 4: if (q8_v70_pair_launch<4>(a, b, x, y1, y2, n_in, n_out, s)) { launch_check(); return true; } break;
++        default: break;
++    }
++#endif
+     switch (ncols) {
+         case 2: q8_0_pair_launch<2>(a, b, x, y1, y2, n_in, n_out, s); break;
+         case 3: q8_0_pair_launch<3>(a, b, x, y1, y2, n_in, n_out, s); break;
+@@ -4258,7 +4317,12 @@ int il_cc() {
+     }
+     return cc[dev];
+ }
+-int il_rows(int type, int ncols, int n_out) { return native_mmvq_il_rows_for(il_cc(), type, ncols, n_out); }
++int il_rows(int type, int ncols, int n_out) {
++    // the sm_86 Qwen4 cells carry their own rows (a cell may take the interleaved kernel where the rows table has 0,
++    // e.g. the Q6_K head at 2 columns); STRATA_MMVQ_IL_PF set (=0 included) keeps the rows table
++    if (const int t = il_pf_86_q4(type, ncols, n_out); t != 0) return t & 15;
++    return native_mmvq_il_rows_for(il_cc(), type, ncols, n_out);
++}
+ int il_pf_table(int type, int ncols, int n_out) {
+     const int cc = il_cc();
+     if ((cc != 80 && cc != 70 && cc != 1201) || ncols < 2 || ncols > 8) return 0;
+@@ -4276,7 +4340,48 @@ int il_pf_table(int type, int ncols, int n_out) {
+     }
+     return 0;
+ }
++// sm_86 (RTX 3090), the Qwen4-35B-A3B UD-IQ4_XS shapes, STRATA_MMVQ_IL_86Q=1 (opt-in; a STRATA_MMVQ_IL_PF or
++// STRATA_MMVQ_IL_ROWS that is set and STRATA_MMVQ_IL_WIDE=0 win): the dense Q5_K ones (attn_gate 2048 -> 4096, class 2; attn_qkv
++// 2048 -> 8192, class 3), back-to-back calls, median of 3 passes, every variant x rows 1/2/4 checked bitwise against today's:
++//   2 columns: variant 4 (pf 0, 5 loads, exact) qkv 19.5 -> 17.0 us, gate 10.6 -> 9.8
++//   3 columns: today's kernel (no variant or rows count beat it)
++//   4 columns: variant 6 (pf 0, 4 loads)          qkv 22.2 -> 20.4 us, gate 13.6 -> 12.3
++// and the verify LM head (Q6_K 2048 -> 248320, class 4), one call each, median of 3: variant 3 at 2 rows a warp,
++//   2 columns 555 -> 483 us (today: b6_mmvq_rows, STRATA_B6_MMVQ_ROWS=1), 3 columns 534 -> 490, 4 columns 561 -> 511
++// (b6 is bitwise the default exact layout, the interleaved kernels bitwise native_mmvq: the same bits throughout)
++constexpr IlPf kIlPf_86_q4[] = {
++    {13, {{0, 0, 0x41, 0x41, 0}, {0, 0, 0, 0, 0}, {0, 0, 0x61, 0x61, 0}}},   // Q5_K
++    {14, {{0, 0, 0, 0, 0x32}, {0, 0, 0, 0, 0x32}, {0, 0, 0, 0, 0x32}}},      // Q6_K (the head)
++};
++// 5..8 columns (MTP windows of 5+, lookup windows, and the batch server's windows of 5..8 slots; without these cells
++// native_mmvq_il has no sm_86 cell past 4 columns, and the call runs b6_mmvq_rows; STRATA_MMVQ_IL_WIDE=0 turns them off too): today's kernel
++// (variant 0) at 2 rows a warp (launch_il_rows maps 4 to 2 past 4 columns; the bench rows 2 / 4 / 8 tie).  RTX 3090 at 350 W, lowt_bench (cold weights), median of 3, b6 rows -> il:
++//   Q5_K 2048 -> 4096  T5 14.9 -> 13.6 us, T6 18.2 -> 16.3, T7 19.8 -> 17.1, T8 24.0 -> 18.8
++//   Q5_K 2048 -> 8192  T5 27.1 -> 23.3,    T6 32.9 -> 28.1, T7 35.9 -> 29.5, T8 44.6 -> 31.8
++//   Q6_K head 248320   T5 987 -> 789,      T6 1145 -> 842,  T7 1240 -> 913,  T8 1475 -> 1021
++// (every hash equal: the interleaved kernels are bitwise native_mmvq, b6 bitwise its default layout)
++constexpr IlPf58 kIlPf58_86_q4[] = {
++    {13, {{0, 0, 0x02, 0x02, 0}, {0, 0, 0x02, 0x02, 0}, {0, 0, 0x02, 0x02, 0}, {0, 0, 0x02, 0x02, 0}}},   // Q5_K
++    {14, {{0, 0, 0, 0, 0x02}, {0, 0, 0, 0, 0x02}, {0, 0, 0, 0, 0x02}, {0, 0, 0, 0, 0x02}}},              // Q6_K (the head)
++};
+ int g_tune_rows = 0;   // native_mmvq_il_tune (tests, benchmarks): rows a warp for every shape (0: the table)
++int il_pf_86_q4(int type, int ncols, int n_out) {
++    if (!strata::core::q4_opt_enabled()) return 0;
++    static const bool env = [] { const char* v = std::getenv("STRATA_MMVQ_IL_86Q"); return v != nullptr && std::atoi(v) != 0; }();
++    static const bool wide = il_env_on("STRATA_MMVQ_IL_WIDE");
++    if (!env || g_tune_rows != 0 || il_pf_env() >= 0 || (ncols > 4 && !wide) || ncols < 2 || ncols > 8 || il_cc() != 86) return 0;
++    for (const IlEnvRow& e : il_env_rows())   // a STRATA_MMVQ_IL_ROWS cell wins
++        if (e.type == type && e.ncols == ncols) return 0;
++    const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
++    if (ncols > 4) {
++        for (const IlPf58& t : kIlPf58_86_q4)
++            if (t.type == type) return t.v[ncols - 5][cls];
++        return 0;
++    }
++    for (const IlPf& t : kIlPf_86_q4)
++        if (t.type == type) return t.v[ncols - 2][cls];
++    return 0;
++}
+ bool il_pf_default_on(int type, int ncols) {
+     if (g_tune_rows != 0 || il_cc() != 1201 || strata::qwen_defaults_026() || !strata::sm120_series() || !strata::nv8211_current()) return false;
+     static const bool own120 = il_env_on("STRATA_MMVQ_IL_120");
+@@ -4288,6 +4393,7 @@ bool il_pf_default_on(int type, int ncols) {
+ }  // namespace
+ void native_mmvq_il_tune(int rows) { g_tune_rows = rows; }
+ void native_mmvq_il_pf(int pf) { g_il_pf = pf; }
++bool native_mmvq_set_q8_unroll(int on) { g_q8v_force = on; return q8_v70_on() && !s26_tsum_on(); }
+ 
+ namespace {
+ // sm_80 and newer (measured on sm_86 and sm_120), Volta (sm_70) and Pascal (sm_60, sm_61), each with its own table
+@@ -4370,6 +4476,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
+     native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
+ }
+ void native_mmvq_il_tune(int) {}
++bool native_mmvq_set_q8_unroll(int) { return false; }
+ void native_mmvq_il_pf(int) {}
+ #endif  // !__HIPCC__
+ 
+diff --git a/engine/src/kernels/cuda/qsa_decode_attn.cu b/engine/src/kernels/cuda/qsa_decode_attn.cu
+index e76c17a2c..7b6f98389 100644
+--- a/engine/src/kernels/cuda/qsa_decode_attn.cu
++++ b/engine/src/kernels/cuda/qsa_decode_attn.cu
+@@ -1,6 +1,8 @@
+ // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
+ #include "strata/kernels/qsa_decode_attn.hpp"
+ #include "strata/core/rdna23_opt.hpp"
++#include "strata/core/q4_opt.hpp"   // STRATA_ATTN_PF's gate
++#include "strata/core/per_device_flag.hpp"
+ #include "strata/core/sm75_series.hpp"
+ #include "strata/core/sm120_series.hpp"
+ #include "strata/core/geometry.hpp"
+@@ -649,7 +651,7 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
+     }
+ }
+ 
+-template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
++template <int KV_MODE, int NC_ = 2, bool DPP_ = false, int VC_ = 4>
+ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ q, const QsaAttnPools& p,
+                                                       const int32_t* __restrict__ ids,
+                                                       const int32_t* __restrict__ step, int n_kv_heads,
+@@ -776,6 +778,22 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__
+         fold_cell<G>(acc, spt[c], v);
+     };
+     int c = 0;
++    if constexpr (VC_ > 4) {
++        // STRATA_ATTN_PF (sm_86): VC_ cells' V loads in flight together, then folded one by one in ascending
++        // order - the same sums as the four-cell loop below, with a quarter of its waits for memory
++        for (; c + VC_ <= n_here; c += VC_) {
++            long long r[VC_];
++            long long any = 0;
++#pragma unroll
++            for (int j = 0; j < VC_; ++j) { r[j] = srow[c + j]; any |= r[j]; }
++            if (any < 0) break;
++            float v[VC_];
++#pragma unroll
++            for (int j = 0; j < VC_; ++j) v[j] = load_v1<KV_MODE>(p, r[j], t);
++#pragma unroll
++            for (int j = 0; j < VC_; ++j) fold(c + j, v[j]);
++        }
++    }
+     // four cells at a time with their V loads issued together (the loop was one dependent load chain per cell);
+     // a group holding a masked cell (page -1, rare) leaves this loop and the scalar one below finishes the chunk.
+     for (; c + 4 <= n_here; c += 4) {
+@@ -796,7 +814,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__
+     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
+ }
+ 
+-template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
++template <int KV_MODE, int NC_ = 2, bool DPP_ = false, int VC_ = 4>
+ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* __restrict__ q, QsaAttnPools p,
+                                                                    const int32_t* __restrict__ ids,
+                                                                    const int32_t* __restrict__ step, int n_kv_heads,
+@@ -805,8 +823,17 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float*
+                                                                    float* __restrict__ part_m,
+                                                                    float* __restrict__ part_l, int n_chunks,
+                                                                    int cap = 0, long long scratch_stride = 0) {
+-    attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+-                                              n_chunks, cap, scratch_stride);
++#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
++    // STRATA_ATTN_PF's instance (VC_ != 4) is launched on sm_86 in the q4_lite build only: its body is compiled for that alone
++    // (at 247 registers it would spill elsewhere)
++    if constexpr (VC_ != 4) {
++#if __CUDA_ARCH__ != 860 || !defined(STRATA_Q4_OPT)
++        return;
++#endif
++    }
++#endif
++    attn_chunk_pre75_body<KV_MODE, NC_, DPP_, VC_>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
++                                                   n_chunks, cap, scratch_stride);
+ }
+ 
+ // Multi-slot batched form of attn_chunk_kernel_pre75: query blockIdx.z attends over ps.p[blockIdx.z]
+@@ -1070,6 +1097,33 @@ bool pre75_attn() {
+ #endif
+ 
+ #if defined(STRATA_ATTN_PRE75_BUILT)
++bool attn_pf_dev() {   // the current card runs the STRATA_ATTN_PF kernels: a CUDA sm_86 device, the q4_lite build and sm_86 code in the binary
++#if defined(__HIPCC__) || !defined(STRATA_Q4_OPT)
++    return false;
++#else
++    static strata::core::PerDeviceFlag<> flag;
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
++    return flag.get(dev, [](int d) {
++        int ma = 0, mi = 0;
++        cudaFuncAttributes fa{};
++        const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
++                        cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && ma == 8 && mi == 6 &&
++                        cudaFuncGetAttributes(&fa, (const void*) attn_chunk_kernel_pre75<1, 8, false, 16>) == cudaSuccess &&
++                        fa.ptxVersion == 86;   // (a compute_80 PTX JIT reads binaryVersion 86, with the empty body)
++        if (!ok) (void) cudaGetLastError();
++        return ok;
++    });
++#endif
++}
++// STRATA_ATTN_PF=1 (opt-in, the q4_lite build; see launch_chunks_batch)
++[[maybe_unused]] bool attn_pf_on() {   // (no caller on HIP) per device: a layer split can mix cards
++    static const bool env = [] {
++        const char* v = std::getenv("STRATA_ATTN_PF");
++        return v != nullptr && std::atoi(v) != 0 && strata::core::q4_opt_enabled();
++    }();
++    return env && attn_pf_dev();
++}
+ // Opt-in (default OFF): unlock batched multi-slot / multi-row pre75 attention when STRATA_ATTN_DAILY=1 / pre75_attn()
+ // is active. Explicit STRATA_ATTN_PRE75_SLOTS=0/1 wins; otherwise follows STRATA_BATCH_QSA_STREAM_OPT or STRATA_QSA_ATTN_BATCH64=1.
+ bool pre75_slots_on() {
+@@ -1194,6 +1248,15 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
+         launch_pdl(attn_chunk_q8_v3_kernel, grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
+                    (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+     else
++#endif
++#if defined(STRATA_ATTN_PRE75_BUILT) && !defined(__HIPCC__)
++    // STRATA_ATTN_PF (INT8 pools on PR #540's kernel): more K cells a score step (NC) and more V loads in flight (VC),
++    // the same expressions in the same order.  Tried and dropped: all 64 V values loaded before the scores (20.0 us against
++    // 12.8, RTX 3090).  The parity harness names this form as kernel 2.
++    if (kv_mode == 1 && ((kernel < 0 && pre && attn_pf_on()) || kernel == 2)) {
++        attn_chunk_kernel_pre75<1, 8, false, 16><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
++            (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
++    } else
+ #endif
+     if (kv_mode == 3)
+         launch_pdl(STRATA_ATTN_CHUNK_SEL(3, pre), grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
+@@ -1483,6 +1546,13 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
+     }
+ }
+ 
++bool qsa_decode_attn_pf_built() {
++#if defined(STRATA_ATTN_PRE75_BUILT)
++    return attn_pf_dev();
++#else
++    return false;
++#endif
++}
+ // qsa_merge_daily_parity: qsa_decode_attn_batch's two passes apart, the chunk kernel and the merge named by the
+ // arguments (never the environment), so the Daily's kernels and upstream's can be run on the same inputs and the
+ // outputs compared bit for bit.  The engine never calls these.
+@@ -1490,7 +1560,8 @@ void qsa_decode_attn_chunks_only(const float* q, const QsaAttnPools& pools, cons
+                                  int64_t cap, const QsaShapes& s, float* scratch, int64_t n_q, int daily_chunk,
+                                  void* stream) {
+     if (n_q <= 0 || n_q > 65535 || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch ||
+-        !q || !ids || !steps || !pools.page_table || (daily_chunk != 0 && daily_chunk != 1)) {
++        !q || !ids || !steps || !pools.page_table || daily_chunk < 0 || daily_chunk > 2 ||
++        (daily_chunk == 2 && (!qsa_decode_attn_pf_built() || pools.k_q == nullptr || pools.k_q4 != nullptr || pools.v_q4 != nullptr))) {
+         std::fprintf(stderr, "qsa_decode_attn_chunks_only: unsupported geometry or missing buffers\n");
+         std::exit(1);
+     }
+diff --git a/engine/src/kernels/gr_parity.cpp b/engine/src/kernels/gr_parity.cpp
+index 159e2dabe..39088debb 100644
+--- a/engine/src/kernels/gr_parity.cpp
++++ b/engine/src/kernels/gr_parity.cpp
+@@ -565,15 +565,16 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
+                 else unsetenv("STRATA_HC_Q8_FAST");
+ #endif
+             };
+-            // Verify STRATA_HC_Q8_FAST=1 and =2 match =0 BIT-FOR-BIT across T=1..8 (both q8_inject=0 and 1)!
++            // Verify STRATA_HC_Q8_FAST=1 and =2, and STRATA_HC_Q8_UP32 (fm 3, where the card has it), match =0 BIT-FOR-BIT across T=1..8 (both q8_inject=0 and 1)!
+             for (int tt = 1; tt <= T; ++tt) {
+                 for (int qinj = 0; qinj < 2; ++qinj) {
+                     Snapshot s_ref;
+                     std::vector<uint8_t> q_ref((size_t) tt * (N / 32) * 36);
+-                    for (int fm : {0, 1, 2}) {
++                    for (int fm : {0, 1, 2, 3}) {
+                         char fbuf[4];
+                         std::snprintf(fbuf, sizeof(fbuf), "%d", fm);
+-                        set_fast(fbuf);
++                        set_fast(fm == 3 ? "0" : fbuf);
++                        if (!fused_gr_hc_up32(fm == 3) && fm == 3) continue;
+                         std::vector<FusedGrArgs> qa(args.begin(), args.begin() + tt);
+                         for (int t = 0; t < tt; ++t) {
+                             qa[t].q8_down = d_qd;
+@@ -620,6 +621,8 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
+                     }
+                 }
+             }
++            std::printf("  STRATA_HC_Q8_UP32: %s\n", fused_gr_hc_up32(1) ? "compared" : "SKIPPED (needs an sm_86 card, the q4_lite build and sm_86 code)");
++            fused_gr_hc_up32(-1);
+             set_fast(prev_fast ? saved_fast.c_str() : nullptr);
+ #if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+             const bool prev_pdl = strata::kernels::pdl_scope();
+diff --git a/engine/src/kernels/iq_multi_parity.cpp b/engine/src/kernels/iq_multi_parity.cpp
+index 332218c14..e12e1b77a 100644
+--- a/engine/src/kernels/iq_multi_parity.cpp
++++ b/engine/src/kernels/iq_multi_parity.cpp
+@@ -502,6 +502,10 @@ int main(int argc, char** argv) {
+     // layers 1, 4 and 5).  Last, so the checks above keep their random data.
+     for (int gu : {19, 29, 16, 17, 22, 18, 21})
+         for (int dt : {16, 17, 22, 18, 21}) check_grouped(gu, dt, 2048, 512, s, rng);
++    // the same shapes through mode 8's fused gate/up and LDS down kernels (their 16-lane / 8-lane IQ rows where
++    // STRATA_IQ_SUB64 is on: compute capability 8.6 by default, =1 elsewhere), IQ3_XXS / IQ3_S with their staged codebooks
++    for (int gu : {19, 29, 18, 21})
++        for (int dt : {16, 18, 21}) check_grouped_mode8(gu, dt, 2048, 512, s, rng);
+     for (int t : {16, 17, 18, 19, 21, 22, 29}) check_mmvq(t, 2048, 67, s, rng);
+     if (do_bench) bench(s, rng);
+     std::printf("iq_multi_parity: %d failures\n", g_fail);
+diff --git a/engine/src/kernels/native_grouped_parity.cpp b/engine/src/kernels/native_grouped_parity.cpp
+index fcbd9978b..eebddd6d0 100644
+--- a/engine/src/kernels/native_grouped_parity.cpp
++++ b/engine/src/kernels/native_grouped_parity.cpp
+@@ -410,7 +410,7 @@ void check_moe_sh9(cudaStream_t s, std::mt19937& rng, bool do_bench) {
+ #ifdef STRATA_Q6K_EXPERTS
+         {13, 14}, {12, 14}, {14, 14},
+ #endif
+-        {13, 13}, {8, 8},
++        {13, 13}, {8, 8}, {23, 12},
+     };
+     const int n_embd = 2048, n_ff = 512, cap_groups = 64, cap_entries = 64;
+     std::uniform_real_distribution<float> u(-0.5f, 0.5f);
+diff --git a/engine/src/kernels/native_i8_parity.cpp b/engine/src/kernels/native_i8_parity.cpp
+index 816f29a0d..c472ae5a7 100644
+--- a/engine/src/kernels/native_i8_parity.cpp
++++ b/engine/src/kernels/native_i8_parity.cpp
+@@ -10,6 +10,9 @@
+ // maps to are untouched (the NaN pattern is still there), and three runs of the same call give the same bits (the tile order never changes a sum).
+ // Every gate/up format of the kernel with both down formats; groups of 0, 1, 31..33, 47..49, 63..65 and 130 entries (zero-entry groups too),
+ // the three tile sizes (STRATA_I8_TM = 2, 3, 4), scattered destinations, random tokens, stale scratch.
++#include "strata/core/emulate.hpp"
++#include "strata/core/q4_opt.hpp"
++#include "strata/kernels/i8_expert_rule.hpp"
+ #include "strata/kernels/iq_kernels.hpp"
+ 
+ #include <cuda_runtime.h>
+@@ -29,6 +32,7 @@ namespace k = strata::kernels;
+ namespace {
+ 
+ int g_fail = 0, g_run = 0, g_skipped = 0;
++int g_tile6_skipped = 0;
+ 
+ void ck(cudaError_t e, const char* what) {
+     if (e != cudaSuccess) {
+@@ -397,6 +401,41 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937&
+     g_fail += bad;
+ }
+ 
++// Tile 6 (i8t_ampere.cuh) against tile 4: the same bits for every format pair it is built for, at its shape.  Where it may not run (not sm_86, not the q4_lite
++// build) the call takes the stock tile and says so in native_expert_i8_last_launch: the rows are skipped.  On an sm_86 card in the q4_lite build that is a failure,
++// a binary without sm_80+ code included.
++void check_tile6(int gu, int dt, cudaStream_t s, std::mt19937& rng) {
++    set_env("STRATA_I8_SMEM_LIMIT", "0");
++    set_env("STRATA_I8_N8", "0");
++    set_env("STRATA_I8_MMA", "1");
++    if (!k::native_expert_i8_supported(k::native_expert_layout(gu, dt, 2048, 512))) { g_tile6_skipped++; return; }
++    Setup S(gu, dt, 2048, 512, 40, 8, 12, rng, s);
++    int dev = 0, mj = 0, mn = 0;
++    cudaGetDevice(&dev);
++    cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev);
++    cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev);
++    const bool must_run = k::i8t_allowed(k::i8t_card(mj, mn, strata::cc_of(mj, mn)), gu, dt, 2048, 512, strata::core::q4_opt_enabled());
++    int calls = 0, bad = 0;
++    for (const int base : {0, 9})
++        for (const auto& sizes : std::vector<std::vector<int>>{{1, 0, 31, 32, 33}, {47, 48, 49, 0, 63, 64}, {65, 130, 5}, {200, 5, 63, 0, 33}, {311}}) {
++            S.plan_sizes(sizes, base, rng, s);   // (at most 320 entries, S.cap)
++            set_env("STRATA_I8_TM", "4");
++            const auto a = S.result(true, 0x00, s);
++            set_env("STRATA_I8_TM", "6");
++            const auto b = S.result(true, 0x7F, s);
++            if (k::native_expert_i8_last_launch().tile != 6) {
++                if (must_run) { std::printf("%-8s/%-7s  2048 x  512  tile 6 did not run on an sm_86 card  FAIL\n", name_of(gu), name_of(dt)); ++g_fail; return; }
++                std::printf("%-8s/%-7s  2048 x  512  tile 6 skipped: it does not run on this device or in this build\n", name_of(gu), name_of(dt));
++                g_tile6_skipped++;
++                return;
++            }
++            ++calls;
++            if (hash_bits(a) != hash_bits(b)) { std::printf("  tile 6 base %d: not tile 4's bits  FAIL\n", base); ++bad; }
++        }
++    std::printf("%-8s/%-7s  2048 x  512  tile 6, %d calls: %s\n", name_of(gu), name_of(dt), calls, bad ? "FAIL" : "tile 4's bits");
++    g_fail += bad;
++}
++
+ }  // namespace
+ 
+ int main() {
+@@ -447,6 +486,8 @@ int main() {
+         check(pr.first, pr.second, 512, 256, s, rng);
+         check(pr.first, pr.second, 2048, 512, s, rng);
+     }
++    for (const auto& p : k::kI8tPairs) check_tile6(p.gu, p.d, s, rng);
++    if (g_tile6_skipped) std::printf("native_i8_parity: tile 6 not checked (%d pairs skipped)\n", g_tile6_skipped);
+     if (g_run == 0) { std::printf("native_i8_parity: nothing ran (%d skipped: not covered on this device)\n", g_skipped); return 77; }
+     if (g_skipped) std::printf("native_i8_parity: %d format rows skipped: not covered on this device\n", g_skipped);
+     std::printf("native_i8_parity: %s\n", g_fail ? "FAILED" : "all ok");
+diff --git a/engine/src/kernels/qsa_merge_daily_parity.cpp b/engine/src/kernels/qsa_merge_daily_parity.cpp
+index be473d578..e6df9e852 100644
+--- a/engine/src/kernels/qsa_merge_daily_parity.cpp
++++ b/engine/src/kernels/qsa_merge_daily_parity.cpp
+@@ -41,6 +41,8 @@
+ #include <random>
+ #include <vector>
+ 
++extern "C" cudaError_t cudaProfilerStart(void);   // (some toolkits ship without cuda_profiler_api.h)
++
+ namespace k = strata::kernels;
+ 
+ namespace {
+@@ -69,6 +71,7 @@ uint16_t f16_scale_q8(uint32_t r) { return (uint16_t) ((9u << 10) | (r & 0x3FFu)
+ uint16_t f16_scale_q4(uint32_t r) { return (uint16_t) ((13u << 10) | (r & 0x3FFu)); }
+ 
+ constexpr int kFmtF16 = 0, kFmtInt8 = 1, kFmtQ4 = 2, kFmtK8V4 = 3;
++bool g_pf = false;   // STRATA_ATTN_PF's kernel runs here (an sm_86 card and a q4_lite build with sm_86 code)
+ const char* fmt_name(int f) { return f == kFmtF16 ? "fp16" : f == kFmtInt8 ? "int8" : f == kFmtQ4 ? "q4_0" : "k8v4"; }
+ 
+ struct DevicePools {   // every format's pools over the same physical rows; `view` picks what a KV mode reads
+@@ -265,22 +268,26 @@ struct Harness {
+                 entry_same = false;
+             }
+         }
+-        // The Daily's chunk kernel on the same inputs, into NaN-filled scratch, merged by both mergers.
++        // The Daily's chunk kernel on the same inputs, into NaN-filled scratch, merged by both mergers; on INT8 pools
++        // also its STRATA_ATTN_PF form (daily_chunk 2; CUDA sm_86)
+         bool daily_same = true;
+         const size_t scratch_bytes = (size_t) k::qsa_decode_attn_scratch_floats(c.cap, s) * (size_t) c.n_q * 4;
++        const int last_dc = c.fmt == kFmtInt8 && g_pf ? 2 : 1;
++        for (int dc = 1; dc <= last_dc; ++dc) {
+         ck(cudaMemset(scratch, 0xFF, scratch_bytes), "scratch NaN refill");
+-        k::qsa_decode_attn_chunks_only(q, pools.view(c.fmt, table), ids, steps, c.cap, s, scratch, c.n_q, 1, nullptr);
++        k::qsa_decode_attn_chunks_only(q, pools.view(c.fmt, table), ids, steps, c.cap, s, scratch, c.n_q, dc, nullptr);
+         for (int v2 = 0; v2 < 2; ++v2) {
+             ck(cudaMemset(attn_new, 0x7F, n * 4), "attn_new refill");
+             k::qsa_decode_attn_merge_only(steps, c.cap, s, scratch, attn_new, c.n_q, v2, nullptr);
+             ck(cudaDeviceSynchronize(), "daily chunk sync");
+             ck(cudaMemcpy(b.data(), attn_new, n * 4, cudaMemcpyDeviceToHost), "daily chunk output");
+             if (std::memcmp(a.data(), b.data(), n * 4) != 0) {
+-                std::printf("FAIL Daily chunk kernel + %s differs from upstream reference\n",
++                std::printf("FAIL Daily chunk kernel %d + %s differs from upstream reference\n", dc,
+                             v2 ? "attn_merge_v2_kernel" : "attn_merge_kernel");
+                 daily_same = false;
+             }
+         }
++        }
+         return same && nan == 0 && entry_same && daily_same;
+     }
+ };
+@@ -298,10 +305,18 @@ void bench(Harness& hx, std::mt19937& rng) {
+     for (int64_t cap : {(int64_t) 2051, (int64_t) 32768})
+     for (int fmt : {kFmtQ4, kFmtInt8, kFmtF16}) {
+         for (int n_q : {1, 2, 3, 4}) {
+-            for (int width : {64, 2051, 16384, 31000, 32768}) {
++            for (int width : {64, 512, 2051, 16384, 31000, 32768}) {
+                 Case c;
+                 c.fmt = fmt;
+                 if (width > cap) continue;
++                // QSA_BENCH_ONLY=FMT,CAP,NQ,WIDTH (for a profiler): that shape only
++                if (const char* only = std::getenv("QSA_BENCH_ONLY")) {
++                    char want[96], have[96];
++                    std::snprintf(want, sizeof want, "%s", only);
++                    std::snprintf(have, sizeof have, "%s,%lld,%d,%d", fmt_name(fmt), (long long) cap, n_q, width);
++                    if (std::strcmp(want, have) != 0) continue;
++                    ck(cudaProfilerStart(), "profiler start");   // ncu --profile-from-start off: this shape's launches only
++                }
+                 c.cap = cap;
+                 c.n_q = n_q;
+                 c.widths.assign((size_t) n_q, width);
+@@ -309,7 +324,9 @@ void bench(Harness& hx, std::mt19937& rng) {
+                 ck(cudaDeviceSynchronize(), "bench prepare");
+                 double us_ch[3] = {};
+                 for (int arm = 0; arm < 3; ++arm) {   // B1 -> A -> B2: Daily, upstream, Daily chunk kernel
+-                    const int daily = arm == 1 ? 0 : 1;
++                    // QSA_BENCH_DAILY=N: the B arms' daily_chunk (2: the STRATA_ATTN_PF kernel, int8)
++                    static const int bd = std::getenv("QSA_BENCH_DAILY") ? std::atoi(std::getenv("QSA_BENCH_DAILY")) : 1;
++                    const int daily = arm == 1 ? 0 : (fmt == kFmtInt8 && (bd != 2 || g_pf) ? bd : 1);
+                     auto chunks = [&] {
+                         k::qsa_decode_attn_chunks_only(hx.q, hx.pools.view(fmt, hx.table), hx.ids, hx.steps, c.cap,
+                                                        hx.s, hx.scratch, n_q, daily, nullptr);
+@@ -373,6 +390,8 @@ int main(int argc, char** argv) {
+     cudaDeviceProp prop{};
+     ck(cudaGetDeviceProperties(&prop, device), "cudaGetDeviceProperties");
+     std::printf("qsa_merge_daily_parity on device %d (%s, %d.%d)\n", device, prop.name, prop.major, prop.minor);
++    g_pf = k::qsa_decode_attn_pf_built();
++    std::printf("STRATA_ATTN_PF chunk kernel: %s\n", g_pf ? "checked on int8 pools" : "SKIPPED (needs an sm_86 card and a q4_lite build with sm_86 code)");
+ 
+     std::mt19937 rng(20261004u);
+     Harness hx;
+diff --git a/engine/src/prefill/kernels.cu b/engine/src/prefill/kernels.cu
+index ad554bdc1..0da667ef5 100644
+--- a/engine/src/prefill/kernels.cu
++++ b/engine/src/prefill/kernels.cu
+@@ -10,6 +10,7 @@
+ #include "strata/core/emulate.hpp"
+ #include "strata/core/per_device_flag.hpp"
+ #include "strata/core/nv8211.hpp"
++#include "strata/core/q4_opt.hpp"
+ #include "strata/core/device_error_exit.hpp"
+ #include "strata/core/halo_q4.hpp"
+ 
+@@ -3239,6 +3240,9 @@ __device__ __forceinline__ void uc_mma(float (&d)[4], const unsigned (&a)[4], un
+                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+ }
+ #endif
++// SWZ 0: the kernel of every card.  SWZ 8 (STRATA_UC_SWZ=1, its code is built for sm_86 only): the column tiles in groups of 8, all
++// token tiles of a group before the next one, so the blocks in flight share 8 column tiles of w_up as well; only which tile a block computes changes
++template <int SWZ>
+ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* __restrict__ lo16,
+                                                               const uint16_t* __restrict__ wu,
+                                                               const float* __restrict__ R, const float* __restrict__ rs,
+@@ -3247,6 +3251,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
+                                                               uint16_t* __restrict__ mixed_h,
+                                                               int64_t T) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    if constexpr (SWZ == 0 || __CUDA_ARCH__ == 860) {
+     static_assert(HC == 4 && (N % UC_BD) == 0 && (LR % UC_KC) == 0, "gr_upmix_cuda_kernel geometry");
+     union UpSmem {
+         struct {
+@@ -3270,10 +3275,18 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
+     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 1, wn = warp & 1;
+     // blocks column-tile fastest: the blocks in flight share a token tile (its lo16 rows stay in L2, the epilogue's R
+     // reads run along rows)
+-    const int64_t t0 = (int64_t) blockIdx.y * UC_BM;
+-    const int d0 = blockIdx.x * UC_BD;
+-    // the epilogue's R rows (128 tokens x 4 streams x 128 bytes) asked into L2 now, so they arrive under the GEMM
+-    for (int i = tid; i < UC_BM * HC; i += 256) {
++    int64_t t0 = (int64_t) blockIdx.y * UC_BM;
++    int d0 = blockIdx.x * UC_BD;
++    if constexpr (SWZ > 0) {
++        const int nC = (int) gridDim.x, nT = (int) gridDim.y;
++        const int l = (int) blockIdx.y * nC + (int) blockIdx.x;
++        const int grp = l / (SWZ * nT), q = l - grp * SWZ * nT;
++        const int gc = min(SWZ, nC - grp * SWZ);
++        t0 = (int64_t) (q / gc) * UC_BM;
++        d0 = (grp * SWZ + q % gc) * UC_BD;
++    }
++    // the epilogue's R rows (128 tokens x 4 streams x 128 bytes) asked into L2 now, so they arrive under the GEMM (slower in the grouped order)
++    for (int i = tid; SWZ == 0 && i < UC_BM * HC; i += 256) {
+         const int64_t t = t0 + (i >> 2);
+         if (t < T) uc_pf_l2(R + t * D + (i & 3) * N + d0);
+     }
+@@ -3445,6 +3458,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
+             }
+         }
+     }
++    }
+ #endif
+ }
+ __global__ void __launch_bounds__(256) bf16_dot_rows_kernel(const uint16_t* __restrict__ x16,
+@@ -3566,6 +3580,33 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
+                                                                           mixed_h, mixed16_lo);
+     check("gr_mix_r");
+ }
++static int g_uc_swz = -1;   // gr_upmix_swz (tests)
++// STRATA_UC_SWZ=1 (opt-in): the grouped block order, on an sm_86 card in the q4_lite build with STRATA_Q4_OPT on
++static bool uc_swz_on(int dev) {
++#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
++    static const bool env = [] { const char* v = std::getenv("STRATA_UC_SWZ"); return v != nullptr && v[0] == '1'; }();
++    static strata::core::PerDeviceFlag<> flag;
++    return (g_uc_swz >= 0 ? g_uc_swz != 0 : env) && strata::core::q4_opt_enabled() && flag.get(dev, [](int d) {
++        int mj = 0, mn = 0;
++        cudaFuncAttributes fa{};
++        const bool yes = cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
++                         cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && mj == 8 && mn == 6 &&
++                         cudaFuncGetAttributes(&fa, gr_upmix_cuda_kernel<8>) == cudaSuccess &&
++                         fa.ptxVersion == 86;   // (a compute_80 PTX JIT reads binaryVersion 86, with the empty body)
++        if (yes) cudaFuncSetAttribute(gr_upmix_cuda_kernel<8>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
++        cudaGetLastError();
++        return yes;
++    });
++#else
++    (void) dev;
++    return false;
++#endif
++}
++bool gr_upmix_swz(int on) {
++    int dev = 0;
++    g_uc_swz = on;
++    return cudaGetDevice(&dev) == cudaSuccess && uc_swz_on(dev);
++}
+ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
+               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
+ #if defined(__HIPCC__)
+@@ -3592,10 +3633,10 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const
+         cudaFuncAttributes fa{};
+         const bool good = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                           strata::cc_major_of(major) >= 8 &&
+-                          cudaFuncGetAttributes(&fa, gr_upmix_cuda_kernel) == cudaSuccess &&
++                          cudaFuncGetAttributes(&fa, gr_upmix_cuda_kernel<0>) == cudaSuccess &&
+                           fa.binaryVersion >= 80;
+         if (good) {
+-            cudaFuncSetAttribute(gr_upmix_cuda_kernel,
++            cudaFuncSetAttribute(gr_upmix_cuda_kernel<0>,
+                                  cudaFuncAttributePreferredSharedMemoryCarveout,
+                                  cudaSharedmemCarveoutMaxShared);
+         }
+@@ -3603,8 +3644,12 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const
+         return good;
+     });
+     if (!ok) return false;
+-    gr_upmix_cuda_kernel<<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
+-        lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
++    const dim3 grid(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM));
++#if defined(STRATA_Q4_OPT)
++    if (uc_swz_on(dev)) gr_upmix_cuda_kernel<8><<<grid, 256, 0, (cudaStream_t) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
++    else
++#endif
++    gr_upmix_cuda_kernel<0><<<grid, 256, 0, (cudaStream_t) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+     check("gr_upmix");
+     return true;
+ #endif
+diff --git a/engine/src/q4lite/q4_hc.cu b/engine/src/q4lite/q4_hc.cu
+index d5b3148d8..b4731c167 100644
+--- a/engine/src/q4lite/q4_hc.cu
++++ b/engine/src/q4lite/q4_hc.cu
+@@ -315,7 +315,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_r(const float* __restrict__ t
+     }
+ }
+ 
+-// k_hc_up_mix_m<DPB> reading hn as h * rstd * (1 + w) (bit-identical to k_hc_up_mix_r), for k_hc_nd when STRATA_Q4_HC_DPB=4 / STRATA_Q4_ARCH=1
++// k_hc_up_mix_m<DPB> reading hn as h * rstd * (1 + w) (bit-identical to k_hc_up_mix_r), for k_hc_nd (default DPB=4 on CUDA; STRATA_Q4_HC_DPB=2 selects k_hc_up_mix_r)
+ template <int DPB>
+ __global__ void __launch_bounds__(256) k_hc_up_mix_r_m(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ h, const float* __restrict__ w,
+                                                        const float* __restrict__ rstd, int hc, int D, float inv_hc, float* __restrict__ x_all) {
+@@ -850,24 +850,28 @@ bool hc_fused_ok(int hc, int D, int rank, int K, int N) { return hc == 4 && D ==
+ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, const float* e_down, const int8_t* q_up, const float* e_up, const int8_t* q_inj, const float* e_inj, int hc, int D, int rank,
+                    float eps, int N, float* hn, float* rot, float* t, float* raw, float* x, cudaStream_t s) {
+ #if !defined(STRATA_USE_HIP)
+-    // default on, except on a card below sm_75: on a V100 the one-kernel form is 4.7 % slower than the three launches (Compact plain decode 88.9 against 93.1 tok/s, same ids);
+-    // STRATA_Q4_D_HC=1 forces it on there, =0 off everywhere
++    // default on from sm_75 when the card has >= 64 SMs: below sm_75 (V100, P40) k_hc_nd regresses 4.7-11.6 %,
++    // and on sub-64-SM cards (e.g. RTX 5060 Ti, 36 SMs) k_hc_nd runs 1 CTA/SM with 32 KiB SMEM and reloads 64 KiB/CTA
++    // (1.34 GB/tok L2 pressure), costing ~5 % against the three-launch path with k_hc_up_mix_m<8>;
++    // STRATA_Q4_D_HC=1 forces it on everywhere, =0 off everywhere.
+     static const bool nd = [] {
+         const char* e = std::getenv("STRATA_Q4_D_HC");
+         if (e && e[0] == '0') return false;
+         if (e && e[0] == '1') return true;
+-        int dev = 0, major = 0, minor = 0;
++        int dev = 0, major = 0, minor = 0, sms = 0;
+         if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
+-            return major * 10 + minor >= 75;
++            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
++            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess)
++            return major * 10 + minor >= 75 && sms >= 64;
+         (void) cudaGetLastError();
+         return true;
+     }();
+     if (nd && N == 1 && hc == 4 && D == 2048 && rank == 256) {   // two launches instead of three (hn holds the four group rstd values)
+-        static const int dpb = strata::core::q4_arch_int("STRATA_Q4_HC_DPB", 2, 4);
++        static const int dpb = strata::core::q4_arch_int("STRATA_Q4_HC_DPB", 4, 4);
++        const float inv_hc_r = 1.0f / static_cast<float>(hc);
+         k_hc_nd<<<rank + (q_inj ? hc : 0), 128, 0, s>>>(q_down, e_down, rank, q_inj ? q_inj : q_down, q_inj ? e_inj : e_down, h, norm_w, eps, t, raw, hn);
+-        if (dpb == 4) strata::ling32::gpu::launch_pdl(k_hc_up_mix_r_m<4>, dim3(D / 4), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, 1.0f / static_cast<float>(hc), x);
+-        else strata::ling32::gpu::launch_pdl(k_hc_up_mix_r, dim3(D / 2), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, 1.0f / static_cast<float>(hc), x);   // programmatic launch when STRATA_Q4_D_PDL is on (sm_90+), a plain launch otherwise
++        if (dpb >= 4) strata::ling32::gpu::launch_pdl(k_hc_up_mix_r_m<4>, dim3(D / 4), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, inv_hc_r, x);
++        else strata::ling32::gpu::launch_pdl(k_hc_up_mix_r, dim3(D / 2), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, inv_hc_r, x);   // programmatic launch when STRATA_Q4_D_PDL is on (sm_90+), a plain launch otherwise
+         return;
+     }
+ #endif
+@@ -900,10 +904,16 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
+         return;
+     }
+ #else
+-    static const int cuda_dpb = strata::core::q4_arch_int("STRATA_Q4_HC_DPB", 2, 4);
+-    if (cuda_dpb == 4 && N == 1 && D % 4 == 0) {
+-        k_hc_up_mix_m<4><<<dim3(D / 4, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);   // 4 positions per block: halves silu+FWHT recomputation and keeps all 8 warps busy
+-        return;
++    static const int cuda_dpb = strata::core::q4_arch_int("STRATA_Q4_HC_DPB", 8, 8);
++    if (N == 1) {
++        if (cuda_dpb >= 8 && D % 8 == 0) {
++            k_hc_up_mix_m<8><<<dim3(D / 8, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);   // 8 positions per block: cuts silu+FWHT recomputation 4x on the 3-launch path
++            return;
++        }
++        if (cuda_dpb >= 4 && D % 4 == 0) {
++            k_hc_up_mix_m<4><<<dim3(D / 4, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);   // 4 positions per block: halves silu+FWHT recomputation and keeps all 8 warps busy
++            return;
++        }
+     }
+ #endif
+     switch (N) {   // CUDA and HIP (when verify reuse active): a window of 2..16 tokens in one block (the up weights are read once across all tokens)
+@@ -932,7 +942,13 @@ void hc_read_fused_f(const float* h, const float* norm_w, const uint8_t* w_down,
+     k_hc_norm_rot<<<dim3(hc, 1), 256, 0, s>>>(h, norm_w, hc, D, eps, hn, rot);
+     const int K = hc * D;
+     k_s8_split2f<<<rank + (w_inj ? hc : 0), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, K, rot, t, raw);
+-    k_hc_up_mix_f<<<D / 2, 256, 0, s>>>(t, w_up, hn, hc, D, 1.0f / static_cast<float>(hc), x);
++    const float inv_hc_f = 1.0f / static_cast<float>(hc);
++#if !defined(STRATA_USE_HIP)
++    static const int f_dpb = strata::core::q4_arch_int("STRATA_Q4_HC_DPB", 4, 4);
++    if (f_dpb >= 4 && D % 4 == 0) k_hc_up_mix_mf<4><<<dim3(D / 4, 1), 256, 0, s>>>(t, w_up, hn, hc, D, inv_hc_f, x);
++    else
++#endif
++    k_hc_up_mix_f<<<D / 2, 256, 0, s>>>(t, w_up, hn, hc, D, inv_hc_f, x);
+ }
+ bool hc_fused_ok_halo(int hc, int D, int rank, int K, int N) { return hc == 4 && D == 2048 && rank == 256 && K == hc * D && N >= 1 && N <= 64; }
+ 
+diff --git a/engine/tests/cuda/prefill_86q_parity.cpp b/engine/tests/cuda/prefill_86q_parity.cpp
+new file mode 100644
+index 000000000..5a9701137
+--- /dev/null
++++ b/engine/tests/cuda/prefill_86q_parity.cpp
+@@ -0,0 +1,78 @@
++// tests/cuda/prefill_86q_parity.cpp - gr_upmix's grouped block order (STRATA_UC_SWZ, sm_86, q4_lite) against the default order, bit for bit.
++// Exit 77 (skip) where the build or the card does not have it.
++#include "strata/core/geometry.hpp"
++#include "strata/prefill/kernels.hpp"
++
++#include <cuda_runtime.h>
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <vector>
++
++namespace {
++namespace P = strata::prefill;
++constexpr auto G = strata::core::kCompiledGeometry;
++constexpr int64_t N = G.n_embd, D = N * G.hc;
++
++void ck(cudaError_t e, const char* what) {
++    if (e != cudaSuccess) { std::printf("FAIL %s: %s\n", what, cudaGetErrorString(e)); std::exit(1); }
++}
++template <class T> struct Buf {
++    T* p = nullptr;
++    size_t n;
++    explicit Buf(size_t n_) : n(n_) { ck(cudaMalloc((void**) &p, n * sizeof(T)), "malloc"); ck(cudaMemset(p, 0x5a, n * sizeof(T)), "fill"); }
++    Buf(const Buf&) = delete;
++    Buf& operator=(const Buf&) = delete;
++    ~Buf() { cudaFree(p); }
++    void put(const std::vector<T>& v) { ck(cudaMemcpy(p, v.data(), n * sizeof(T), cudaMemcpyHostToDevice), "put"); }
++    std::vector<T> get() const { std::vector<T> v(n); ck(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost), "get"); return v; }
++};
++template <class T> bool same(const std::vector<T>& a, const std::vector<T>& b) {
++    return std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0;
++}
++template <class F> std::vector<float> floats(size_t n, F f) { std::vector<float> v(n); for (auto& x : v) x = f(); return v; }
++}  // namespace
++
++int main() {
++    if (!P::gr_upmix_swz(1)) {
++        std::printf("prefill_86q_parity: needs an sm_86 card, the q4_lite build and sm_86 code in this binary, skipped\n");
++        return 77;
++    }
++    cudaStream_t st;
++    ck(cudaStreamCreate(&st), "stream");
++    std::mt19937 rng(86);
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++    std::uniform_real_distribution<float> un(0.0f, 1.0f);
++    int bad = 0;
++    const int64_t LR = G.hc_lr;
++    auto bf = [&](float f) { union { float f; uint32_t u; } x{f}; return (uint16_t) (x.u >> 16); };
++    for (const int64_t T : {1, 127, 129, 1000, 4096}) {
++        Buf<uint16_t> lo((size_t) (T * LR)), wu((size_t) (D * LR));
++        Buf<float> R((size_t) (T * D)), rs((size_t) (T * G.hc)), w((size_t) D);
++        std::vector<uint16_t> l(lo.n), u(wu.n);
++        for (auto& x : l) x = bf(0.5f * nd(rng));
++        for (auto& x : u) x = bf(0.12f * nd(rng));
++        lo.put(l); wu.put(u);
++        R.put(floats(R.n, [&] { return 3.0f * nd(rng); }));
++        rs.put(floats(rs.n, [&] { return 0.2f + 0.3f * un(rng); }));
++        w.put(floats(w.n, [&] { return 1.0f + 0.1f * nd(rng); }));
++        std::vector<float> m[2];
++        std::vector<uint16_t> b[2], f[2];
++        for (int on = 0; on < 2; ++on) {
++            Buf<float> mb((size_t) (T * N));
++            Buf<uint16_t> bb((size_t) (T * N)), fb((size_t) (T * N));
++            P::gr_upmix_swz(on);
++            if (!P::gr_upmix(lo.p, wu.p, R.p, rs.p, w.p, mb.p, bb.p, fb.p, T, st)) { std::printf("FAIL gr_upmix declined\n"); return 1; }
++            ck(cudaStreamSynchronize(st), "upmix");
++            m[on] = mb.get(); b[on] = bb.get(); f[on] = fb.get();
++        }
++        const bool ok = same(m[0], m[1]) && same(b[0], b[1]) && same(f[0], f[1]);
++        std::printf("%s gated mix, grouped order T=%lld\n", ok ? "ok  " : "FAIL", (long long) T);
++        bad += !ok;
++    }
++    std::printf("prefill_86q_parity: %s\n", bad ? "FAILED" : "OK");
++    return bad ? 1 : 0;
++}
+diff --git a/engine/tests/cuda/prefill_expert_paths_bench.cpp b/engine/tests/cuda/prefill_expert_paths_bench.cpp
+index 9894726b2..c20642c53 100644
+--- a/engine/tests/cuda/prefill_expert_paths_bench.cpp
++++ b/engine/tests/cuda/prefill_expert_paths_bench.cpp
+@@ -659,6 +659,8 @@ const std::vector<Pair>& all_pairs() {
+         // Qwen3.6's K-quant downs (n_ff 512 is a whole number of 256-value blocks)
+         {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, "Q4_K / Q5_K"},         {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, "Q4_K / Q6_K"},
+         {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, "Q5_K / Q6_K"},
++        // Qwen4-35B-A3B UD-IQ4_XS (every layer): IQ4_XS gate/up, Q4_K down
++        {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, "IQ4_XS / Q4_K"},
+         // NVFP4 (ModelOpt packs: Strata's GPTQ pack, NVIDIA's): NVFP4 gate/up and down, the blob's tail = the per-expert scales
+         {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"}};
+     return pairs;
+diff --git a/engine/tests/cuda/q8_unroll_parity.cu b/engine/tests/cuda/q8_unroll_parity.cu
+new file mode 100644
+index 000000000..e1eaba514
+--- /dev/null
++++ b/engine/tests/cuda/q8_unroll_parity.cu
+@@ -0,0 +1,124 @@
++// tests/cuda/q8_unroll_parity.cu - the unrolled Q8_0 GEMV (q8_v70_kernel, 2-4 columns) gives the default kernel's bits.
++//
++// native_mmvq (Q8_0) and native_mmvq_pair at 1-5 columns on the Qwen4-35B-A3B UD-IQ4_XS Q8_0 shapes and a few others,
++// with the unrolled kernel forced off and on (native_mmvq_set_q8_unroll), compared bit for bit.  The kernel is built
++// for sm_70 and sm_86 only: exit 77 (skip) on every other card.
++#include "strata/kernels/iq_kernels.hpp"
++#include "strata/kernels/native_mmvq.hpp"
++
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <vector>
++
++namespace K = strata::kernels;
++
++namespace {
++
++void ck(cudaError_t e, const char* w) {
++    if (e != cudaSuccess) {
++        std::fprintf(stderr, "q8_unroll_parity: %s: %s\n", w, cudaGetErrorString(e));
++        std::exit(1);
++    }
++}
++
++// Q8_0 rows: 34-byte blocks, an fp16 scale then 32 int8
++void* q8_weights(int n_in, int n_out, std::mt19937& rng) {
++    std::vector<uint8_t> w((size_t) n_out * (n_in / 32) * 34);
++    for (auto& b : w) b = (uint8_t) (rng() & 0xffu);
++    std::uniform_real_distribution<float> ud(0.002f, 0.02f);
++    for (size_t k = 0; k < w.size() / 34; ++k) {
++        const uint16_t d = __half_as_ushort(__float2half_rn(ud(rng)));
++        std::memcpy(w.data() + k * 34, &d, 2);
++    }
++    void* dw = nullptr;
++    ck(cudaMalloc(&dw, w.size()), "w");
++    ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "w copy");
++    return dw;
++}
++
++}  // namespace
++
++int main() {
++    int dev = 0, mj = 0, mn = 0, n_dev = 0;
++    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
++        std::printf("q8_unroll_parity: no CUDA device, skipped\n");
++        return 77;
++    }
++    ck(cudaGetDevice(&dev), "device");
++    ck(cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev), "cc");
++    ck(cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev), "cc minor");
++    if (!((mj == 7 && mn == 0) || (mj == 8 && mn == 6))) {
++        std::printf("q8_unroll_parity: the kernel is built for sm_70 / sm_86 only, skipped\n");
++        return 77;
++    }
++    if (!K::native_mmvq_set_q8_unroll(1)) {
++        std::printf("q8_unroll_parity: this binary has no code of the kernel for the card (or STRATA_TSUM is set), skipped\n");
++        return 77;
++    }
++    struct S { int in, out; } shapes[] = {{2048, 8192}, {4096, 2048}, {2048, 512}, {2048, 1024}, {3072, 256}, {8192, 130}, {512, 2048}};
++    cudaStream_t s;
++    ck(cudaStreamCreate(&s), "stream");
++    std::mt19937 rng(17);
++    int bad = 0, runs = 0;
++    for (const S& c : shapes) {
++        void* w1 = q8_weights(c.in, c.out, rng);
++        void* w2 = q8_weights(c.in, c.out, rng);
++        std::vector<float> x((size_t) 5 * c.in);
++        std::normal_distribution<float> nd(0.f, 1.f);
++        for (auto& v : x) v = nd(rng);
++        float *xf = nullptr, *y = nullptr;
++        void* xq = nullptr;
++        ck(cudaMalloc(&xf, x.size() * 4), "x");
++        ck(cudaMemcpy(xf, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x copy");
++        ck(cudaMalloc(&xq, K::native_q8_1_bytes(c.in, 5)), "xq");
++        K::quantize_q8_1_rows(xf, 5, c.in, xq, s);
++        const size_t ny = (size_t) 5 * c.out;
++        ck(cudaMalloc(&y, 2 * ny * 4), "y");
++        for (int T = 1; T <= 5; ++T)
++            for (int pair = 0; pair < 2; ++pair) {
++                if (pair && T < 2) continue;   // native_mmvq_pair: 2-8 columns
++                std::vector<float> ref(2 * ny), got(2 * ny);
++                bool launched[2] = {true, true};
++                for (int v = 0; v < 2; ++v) {
++                    K::native_mmvq_set_q8_unroll(v);
++                    ck(cudaMemsetAsync(y, 0xff, 2 * ny * 4, s), "memset");
++                    if (pair) {   // the pair call declines some shapes (fewer blocks a row than one pass): it must decline both ways
++                        launched[v] = K::native_mmvq_pair(8, w1, w2, xq, y, y + ny, c.in, c.out, T, s);
++                    } else {
++                        K::native_mmvq(8, w1, xq, y, c.in, c.out, T, s);
++                    }
++                    ck(cudaStreamSynchronize(s), "run");
++                    ck(cudaMemcpy(v == 0 ? ref.data() : got.data(), y, 2 * ny * 4, cudaMemcpyDeviceToHost), "y copy");
++                }
++                if (launched[0] != launched[1]) {
++                    std::fprintf(stderr, "FAIL pair %d->%d T%d: launched %d forced off, %d forced on\n", c.in, c.out, T, launched[0], launched[1]);
++                    ++bad;
++                    continue;
++                }
++                if (!launched[0]) continue;
++                ++runs;
++                const size_t n = pair ? 2 * ny : ny;
++                size_t diff = 0;
++                for (size_t i = 0; i < n; ++i) {
++                    if (pair && i >= (size_t) T * c.out && i < ny) continue;   // the unused tail of y1
++                    if (pair && i >= ny + (size_t) T * c.out) continue;
++                    if (!pair && i >= (size_t) T * c.out) continue;
++                    diff += std::memcmp(&ref[i], &got[i], 4) != 0;
++                }
++                if (diff) {
++                    std::fprintf(stderr, "FAIL Q8_0 %d->%d T%d%s: %zu outputs differ\n", c.in, c.out, T, pair ? " pair" : "", diff);
++                    ++bad;
++                }
++            }
++        cudaFree(w1); cudaFree(w2); cudaFree(xf); cudaFree(xq); cudaFree(y);
++    }
++    K::native_mmvq_set_q8_unroll(-1);
++    std::printf("q8_unroll_parity: %d cases, %d differ\n", runs, bad);
++    return bad ? 1 : 0;
++}
+diff --git a/engine/tests/prefill/i8_expert_rule_test.cpp b/engine/tests/prefill/i8_expert_rule_test.cpp
+index 08a7b985b..020aeb738 100644
+--- a/engine/tests/prefill/i8_expert_rule_test.cpp
++++ b/engine/tests/prefill/i8_expert_rule_test.cpp
+@@ -194,6 +194,28 @@ int main() {
+         CHECK(i8_tile_volta(3, 508, false) == 3);
+         CHECK(i8_tile_volta(2, 40, true) == 2);
+     }
++    {
++        // tile 6: only the measured configurations (sm_86, the 7 measured format pairs at 2048 x 512, the q4_lite build with STRATA_Q4_OPT on), and only with STRATA_I8_MMA=1
++        CHECK(i8t_allowed(true, 23, 12, 2048, 512, true));        // UD-IQ4_XS: IQ4_XS / Q4_K
++        CHECK(i8t_allowed(true, 12, 12, 2048, 512, true) && i8t_allowed(true, 12, 14, 2048, 512, true));   // Q4_K_M: Q4_K / Q4_K, Q4_K / Q6_K
++        CHECK(i8t_allowed(true, 12, 13, 2048, 512, true) && i8t_allowed(true, 13, 14, 2048, 512, true));   // UD-Q4_K_XL: Q4_K / Q5_K, Q5_K / Q6_K
++        CHECK(i8t_allowed(true, 21, 12, 2048, 512, true) && i8t_allowed(true, 14, 14, 2048, 512, true));   // UD-Q3_K_XL: IQ3_S / Q4_K; UD-Q5_K_XL: Q6_K / Q6_K
++        CHECK(!i8t_allowed(false, 23, 12, 2048, 512, true));      // sm_80 / sm_89 / sm_120, below sm_80, HIP
++        CHECK(!i8t_allowed(true, 23, 12, 2048, 512, false));      // another build, or STRATA_Q4_OPT=0
++        CHECK(!i8t_allowed(true, 12, 8, 2048, 512, true));        // an unmeasured pair: Q4_K / Q8_0
++        CHECK(!i8t_allowed(true, 13, 13, 2048, 512, true));       // an unmeasured pair: Q5_K / Q5_K
++        CHECK(!i8t_allowed(true, 23, 8, 2048, 512, true));        // UD-IQ4_XS's Q8_0 downs elsewhere
++        CHECK(!i8t_allowed(true, 21, 20, 2048, 512, true));       // the IQ3_S / IQ4_NL packs
++        CHECK(!i8t_allowed(true, 23, 12, 2560, 640, true));       // the same formats at Flash-Next's shape
++        CHECK(!i8t_allowed(true, 23, 12, 2048, 768, true));
++        CHECK(!i8t_allowed(true, 14, 12, 2048, 512, true) && !i8t_allowed(true, 18, 12, 2048, 512, true));   // Q6_K / Q4_K, IQ3_XXS / Q4_K
++        CHECK(i8t_built(23, true) && !i8t_built(23, false) && i8t_built(14, true) && i8t_built(14, false) && !i8t_built(18, true) && !i8t_built(8, false));
++        CHECK(i8t_card(8, 6, 86) && !i8t_card(8, 6, 75) && !i8t_card(8, 9, 86) && !i8t_card(8, 0, 80));   // no emulated card, either way
++        CHECK(!i8t_switch_on(nullptr) && !i8t_switch_on("") && !i8t_switch_on("0") && i8t_switch_on("1"));
++        CHECK(i8t_takes(true, true, 0, kI8tMinAvg) && !i8t_takes(true, true, 0, kI8tMinAvg - 1));   // =1: from kI8tMinAvg entries
++        CHECK(i8t_takes(true, true, 6, 1) && !i8t_takes(true, true, 4, 4096));                      // STRATA_I8_TM=6 drops the floor, another tile keeps it out
++        for (int tm : {0, 4, 6}) CHECK(!i8t_takes(false, true, tm, 4096) && !i8t_takes(true, false, tm, 4096));   // switch off, or outside: never
++    }
+     if (failed) {
+         std::fprintf(stderr, "i8_expert_rule_test: %d check(s) failed\n", failed);
+         return 1;
+diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
+index d59e79538..2f48913d3 100644
+--- a/terminal/data/settings-register.json
++++ b/terminal/data/settings-register.json
+@@ -2041,6 +2041,34 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_ATTN_PF",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
++     "line": 1122,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "int",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [],
++   "status": "opt-in",
++   "owner": "kernels/cuda",
++   "note": "Qwen4 shape (q4_lite) on sm_86: the INT8 K/V attention chunk kernel with more K cells a step and more V loads in flight; bitwise the default kernel. It acts where the STRATA_ATTN_DAILY kernel runs: on sm_86 by default, with cards of different generations or STRATA_SM86_PERF=0 only with STRATA_ATTN_DAILY=1.",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_ATTN_PRE75",
+    "backends": [
+@@ -17442,7 +17470,7 @@
+     },
+     {
+      "file": "engine/src/kernels/cuda/fused_gr.cu",
+-     "line": 4327,
++     "line": 4328,
+      "backend": "cuda-hip",
+      "fn": "getenv"
+     }
+@@ -17583,6 +17611,34 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_HC_Q8_UP32",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/kernels/cuda/fused_gr.cu",
++     "line": 4790,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "int",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [],
++   "status": "opt-in",
++   "owner": "kernels/cuda",
++   "note": "Qwen4 shape (q4_lite) on sm_86, Q8_0 hyper-connection read: the up kernel with 32 columns a block. Alone it gives the bits of STRATA_HC_Q8_FAST=0; with STRATA_HC_Q8_FAST=1 / 2 or STRATA_HC_Q8_Q4=1 it runs behind their down kernel and gives their bits. Off with STRATA_HC_Q8_TC=0 / 2 or STRATA_Q4_OPT=0. Per device, other cards keep their read.",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_HC_REQ8",
+    "backends": [
+@@ -24281,6 +24337,39 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_I8_MMA",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/kernels/cuda/iq_kernels.cu",
++     "line": 7416,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "string",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [],
++   "first_commit": null,
++   "first_date": null,
++   "since": null,
++   "last_commit": null,
++   "last_date": null,
++   "status": "opt-in",
++   "owner": "kernels",
++   "note": "CUDA, sm_86 cards, the Qwen4-35B-A3B build (q4_lite). =1 runs the prompt experts that take our int8 kernels on the int8 tensor cores (tile 6, the same bits), for the K-quant and i-quant format pairs of kI8tPairs (include/strata/kernels/i8_expert_rule.hpp). It acts only on layers that STRATA_EXPERT_I8's kernels take: in a build with llama.cpp's MMQ that needs STRATA_EXPERT_I8=1, and the fused prompt kernels go first. Off with STRATA_Q4_OPT=0 or a STRATA_I8_TM other than 6. Unset or =0: the dp4a tiles.",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_I8_MT",
+    "backends": [
+@@ -24526,7 +24615,7 @@
+    "last_date": "2026-11-17",
+    "status": "research",
+    "owner": "kernels",
+-   "note": "Research: the tile of STRATA_EXPERT_I8's kernels, 2, 3 or 4 rows of 16 entries per thread (32, 48 or 64 entries a block), 8 = the 128-entry tile. Unset: chosen by the entries per expert.",
++   "note": "Research: the tile of STRATA_EXPERT_I8's kernels, 2, 3 or 4 rows of 16 entries per thread (32, 48 or 64 entries a block), 8 = the 128-entry tile. With STRATA_I8_MMA=1: 6 = tile 6 at any number of entries, another tile keeps tile 6 out. Unset: chosen by the entries per expert.",
+    "retire_after": "",
+    "retired_in": ""
+   },
+@@ -36334,6 +36423,39 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_IQ_SUB64",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/kernels/cuda/iq_kernels.cu",
++     "line": 4138,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "flag",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [],
++   "first_commit": null,
++   "first_date": null,
++   "since": null,
++   "last_commit": null,
++   "last_date": null,
++   "status": "rollback",
++   "owner": "kernels/cuda",
++   "note": "On by default on compute capability 8.6 only (RTX 3060 Ti, measured): the IQ expert rows of n_embd 2048 / FF 512 (GSQ-RCO Qwen4 GGUFs) as 16-lane gate/up and 8-lane down rows, bitwise the same output. Set to 0 to return to the full-warp rows; =1 turns it on for any other CUDA card (not measured there). engine/src/kernels/cuda/iq_kernels.cu iq_sub64_on.",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_KEEP_IO_PRIORITY",
+    "backends": [
+@@ -45884,6 +46006,37 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_MMVQ_IL_86Q",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/kernels/cuda/native_mmvq.cu",
++     "line": 4370,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "int",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/MMVQ_IL_TABLE.md:40",
++    "docs/MMVQ_IL_TABLE.md:51"
++   ],
++   "status": "opt-in",
++   "owner": "kernels/cuda",
++   "note": "Qwen4 shape (q4_lite) on sm_86: interleaved GEMV cells for the UD-IQ4_XS Q5_K projections and the Q6_K head at 2-8 tokens, while STRATA_MMVQ_IL_PF is unset; bitwise. A matching STRATA_MMVQ_IL_ROWS cell wins, STRATA_MMVQ_IL_WIDE=0 turns the 5-8 token cells off, STRATA_Q4_OPT=0 all of them.",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_MMVQ_IL_89",
+    "backends": [
+@@ -46762,7 +46915,7 @@
+    "last_date": "2026-12-07",
+    "status": "opt-in",
+    "owner": "kernels/cuda",
+-   "note": "9th-route Q8_0 shared expert folded into the q4_lite MoE fused gate/up and down PDL launches (0-ULP to shared_expert_multi; only for a 2048 -> 512 shared expert). =1 forces, =0 off. Unset: off unless a desktop sm_120 card takes the #8211 parts (engine/include/strata/core/nv8211.hpp). REVIEW-NV 2026-12-07.",
++   "note": "9th-route Q8_0 shared expert folded into the q4_lite MoE fused gate/up and down PDL launches (0-ULP to shared_expert_multi; only for a 2048 -> 512 shared expert). =1 forces, =0 off. Unset: off unless a desktop sm_120 card takes the #8211 parts (engine/include/strata/core/nv8211.hpp). REVIEW-NV 2026-12-07. =1 on sm_86 (opt-in): also UD-IQ4_XS (IQ4_XS gate/up, Q4_K down); the other format pairs need STRATA_GU_NT512=1 there. Needs STRATA_LFUSE=1 and STRATA_EXP_MODE=8 (sm_86 defaults, not with STRATA_SM86_PERF=0).",
+    "retire_after": "",
+    "retired_in": ""
+   },
+@@ -62559,7 +62712,7 @@
+    "reads": [
+     {
+      "file": "engine/src/q4lite/q4_hc.cu",
+-     "line": 856,
++     "line": 858,
+      "backend": "cuda-hip",
+      "fn": "getenv"
+     }
+@@ -62580,7 +62733,7 @@
+    "last_date": "2026-12-05",
+    "status": "rollback",
+    "owner": "q4lite",
+-   "note": "strata-q4-lite decode, one token: the hyper-connection read in two launches (norm + rotation + down + inject, then up + mix) with explicit non-contracted products so the result is bit-identical to the three-kernel path. Default on from sm_75 (and on every HIP card); below sm_75 (V100, P40) the default is off, because the one-kernel form is 4.7 percent slower there (V100 Compact plain decode 88.9 against 93.1 tok/s, same ids). STRATA_Q4_D_HC=1 forces it on everywhere, 0 turns it off everywhere.",
++   "note": "CUDA-only (compiled out on HIP): defaults off below sm_75 (V100 4.7 percent slower, P40 11.6 percent slower vs. k_hc_up_mix) and below 64 SMs (RTX 5060 Ti 36 SMs ~5 percent slower than the three-launch path with k_hc_up_mix_m<8>); defaults on at sm_75+ with >= 64 SMs (A100 108 SMs +4.4 to +4.5 percent faster than D_HC=0, paired with k_hc_up_mix_r_m<4>). Explicit 1 forces it on on CUDA, 0 turns it off on CUDA.",
+    "retire_after": "",
+    "retired_in": ""
+   },
+@@ -63282,26 +63435,32 @@
+    "reads": [
+     {
+      "file": "engine/src/q4lite/q4_hc.cu",
+-     "line": 867,
++     "line": 870,
+      "backend": "cuda-hip",
+      "fn": "q4_arch_int"
+     },
+     {
+      "file": "engine/src/q4lite/q4_hc.cu",
+-     "line": 897,
++     "line": 901,
+      "backend": "hip",
+      "fn": "q4_arch_flag"
+     },
+     {
+      "file": "engine/src/q4lite/q4_hc.cu",
+-     "line": 903,
++     "line": 907,
++     "backend": "cuda-hip",
++     "fn": "q4_arch_int"
++    },
++    {
++     "file": "engine/src/q4lite/q4_hc.cu",
++     "line": 947,
+      "backend": "cuda-hip",
+      "fn": "q4_arch_int"
+     }
+    ],
+    "parse": "int",
+    "default_state": "off",
+-   "code_default": "2 (STRATA_Q4_ARCH=1: the arch value)",
++   "code_default": "4 (STRATA_Q4_ARCH=1: the arch value)",
+    "engine_sets": [],
+    "engine_defaults": [],
+    "launch_files": [],
+@@ -63315,7 +63474,7 @@
+    "last_date": "2026-12-08",
+    "status": "opt-in",
+    "owner": "q4lite",
+-   "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy) (value 2 = 0.2.29, 4 = arch; the old notes call it STRATA_Q4_HC_4COL)",
++   "note": "strata-q4-lite hyper-connection up/mix positions per block (DPB): on CUDA N=1, defaults to 4 on the two-launch nd path (k_hc_up_mix_r_m<4>) and unpacked S8F path (k_hc_up_mix_mf<4>), and 8 on the three-launch path (k_hc_up_mix_m<8>). Explicit STRATA_Q4_HC_DPB=2 (or <4) rolls all CUDA paths back to the 2-col kernels (k_hc_up_mix_r / k_hc_up_mix / k_hc_up_mix_f); 4 forces 4-col across all CUDA paths; 8 selects 8-col on the three-launch path (clamped to 4 on nd/S8F). On HIP, off by default; non-zero or STRATA_Q4_ARCH=1 enables N=2..16 verify weight reuse via k_hc_up_mix_n<N> (old notes call it STRATA_Q4_HC_4COL).",
+    "retire_after": "",
+    "retired_in": ""
+   },
+@@ -66191,7 +66350,7 @@
+    "reads": [
+     {
+      "file": "engine/src/kernels/cuda/native_mmvq.cu",
+-     "line": 1694,
++     "line": 1715,
+      "backend": "cuda-hip",
+      "fn": "getenv"
+     }
+@@ -66214,7 +66373,7 @@
+    "last_date": "2026-11-22",
+    "status": "opt-in",
+    "owner": "kernels/cuda",
+-   "note": "Volta (sm_70) only: the dense Q8_0 GEMV of 2-4 columns with its block loop unrolled (n_in a multiple of 1024), bitwise the default kernel; not taken with STRATA_TSUM=1.",
++   "note": "Volta (sm_70), and sm_86 in q4_lite builds: the dense Q8_0 GEMV of 2-4 columns with its block loop unrolled (n_in a multiple of 1024), bitwise the default kernel; not taken with STRATA_TSUM=1.",
+    "retire_after": "",
+    "retired_in": ""
+   },
+@@ -79622,6 +79781,34 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_UC_SWZ",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/prefill/kernels.cu",
++     "line": 3587,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "int",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [],
++   "status": "opt-in",
++   "owner": "prefill",
++   "note": "Qwen4 shape (q4_lite) on sm_86, prompt reads: the gated mix takes its column tiles in groups of 8; the same bits. It acts where STRATA_HC_UPMIX=1 runs (an sm_86 default, not with STRATA_SM86_PERF=0), on chunks of 33 tokens and more. Off with STRATA_Q4_OPT=0.",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_UMA",
+    "backends": [
+diff --git a/tools/check_cuda_spills.py b/tools/check_cuda_spills.py
+index 365f33638..5c6016a3a 100644
+--- a/tools/check_cuda_spills.py
++++ b/tools/check_cuda_spills.py
+@@ -67,7 +67,9 @@ ALLOWED = {
+     # spill 12 / 12 at 80 registers under __launch_bounds__(256)
+     "strata::kernels::native_gu_amd_kernel": {"sm_120": (16, 0)},
+     # spill 12 / 24 (sm_86), 16 / 32 (sm_120) at 64 registers under __launch_bounds__(256), no local array
+-    "strata::kernels::native_gu_fused_kernel": {"sm_120": (8, 0), "sm_86": (8, 0)},
++    # STRATA_IQ_SUB64 (NV64_SUB16, mode 7 / 8), CUDA 13.2: sm_120 / sm_121 allowance raised from STACK 8 to 24 (measured): the
++    # IQ2_S 16-lane instance spills 28 / 80 at 64 registers, as main's <22, 256, false, false, true> already does (24 bytes)
++    "strata::kernels::native_gu_fused_kernel": {"sm_120": (24, 0), "sm_121": (24, 0), "sm_86": (8, 0)},
+     # spill 8 / 4 at 48 registers (sm_86), 8 / 8 at 80 (sm_120) under __launch_bounds__(256), no local array
+     "strata::kernels::native_gu_lds_kernel": {"sm_120": (8, 0), "sm_86": (8, 0)},
+     # int32_t my[10]: the lane's selected expert ids (no spill)
+@@ -142,7 +144,10 @@ ALLOWED = {
+     "strata::kernels::{anonymous}::native_down_kernel": {"sm_86": (8, 0)},
+     # int off[GRP_NC] / float s[GRP_NC] (GRP_NC = 4): per-entry token offsets and partial sums, plus spill 16 / 16
+     # (sm_86), 12 / 12 (sm_120)
+-    "strata::kernels::{anonymous}::native_down_multi_kernel": {"sm_120": (48, 0), "sm_86": (64, 0)},
++    # STRATA_IQ_SUB64 (NV16_SUB8), CUDA 13.2: sm_86 allowance raised from STACK 64 to 96, sm_120 / sm_121 from 48 to 64
++    # (measured): the 8-lane IQ down instances keep 64 bytes of arrays, and on sm_86 IQ2_XS spills up to 20 / 40 and IQ3_S 40 / 64 at
++    # 64 registers
++    "strata::kernels::{anonymous}::native_down_multi_kernel": {"sm_120": (64, 0), "sm_121": (64, 0), "sm_86": (96, 0)},
+     # spill 4 / 4 at 80 (sm_86) / 48 (sm_120) registers under __launch_bounds__(256), no local array
+     "strata::kernels::{anonymous}::native_gu_kernel": {"sm_120": (8, 0), "sm_86": (8, 0)},
+     # const int off[1..4] / float s[1..4] per entry group; since v0.2.2 the 8-lane trellis rows (TG 144 / 145, STAGE_GRID)

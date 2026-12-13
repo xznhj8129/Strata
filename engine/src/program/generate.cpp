@@ -3680,6 +3680,33 @@ private:
     int configured_;
 };
 
+// STRATA_SPEC_SKIP=K (opt-in, needs STRATA_SPEC_COST=1): after the cost rule has kept a one-row MTP window K rounds in a row, the
+// following rounds run no draft at all - one row is verified instead, and the drafter's K/V still catches the committed row up - and
+// the draft is re-probed every kSpecSkipReprobe rounds, so a change of content puts the drafter back to work.  A draft round pays the
+// layer's rest (router, experts, head) even when its window is one row; this gate saves that while the window is one row anyway.
+// Skipping is not allowed where the round's draft is still consumed: a gated proposal (its packet), a suffix or lookup draft (its
+// first token is the agreement test and the chain's tail), or an MTP round that also reads the next window's PLE rows ahead.
+class SpecSkipGate {
+public:
+    SpecSkipGate() {
+        if (const char* v = std::getenv("STRATA_SPEC_SKIP"); v != nullptr && v[0] != '\0') rounds_ = std::max(0, std::atoi(v));
+    }
+    bool on() const { return rounds_ > 0; }
+    void observe(int chain_rows) {   // the rows the cost rule kept in the draft round that just ran
+        if (chain_rows != 1 || !on()) { streak_ = 0; since_probe_ = 0; return; }
+        ++streak_;
+    }
+    bool skip() const { return on() && streak_ >= rounds_ && since_probe_ < kReprobe - 1; }
+    void skipped() { ++since_probe_; }
+    void probed() { since_probe_ = 0; }
+    void reset() { streak_ = 0; since_probe_ = 0; }
+private:
+    static constexpr int kReprobe = 16;   // one draft round this often, however long the one-row streak runs
+    int rounds_ = 0;                      // K; 0 = off
+    int streak_ = 0;                      // consecutive draft rounds whose cost rule kept one row
+    int since_probe_ = 0;                 // draft rounds skipped since the last probe
+};
+
 // Prepare one gated window from the last successful producer result. Context room
 // is fixed before consulting D; the producer was already capped before drawing.
 // No max_new/output-cap shortening: the ordinary emission loop owns that limit.
@@ -17890,6 +17917,7 @@ int main(int argc, char** argv) {
         const bool spec_cost = [] { const char* v = std::getenv("STRATA_SPEC_COST"); return v != nullptr && v[0] == '1'; }();   // cost-aware MTP window (A/B arm)
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // the window the cost-aware rule kept in the MTP chain just drafted
+        SpecSkipGate spec_skip;   // STRATA_SPEC_SKIP: no draft round while the cost rule keeps one row (reset per request)
         policy.set_robust(spec_cost);
         if (spec_cost && use_mtp)
             mtp.set_chain_rule([&](int idx, float pj) {
@@ -20907,6 +20935,7 @@ int main(int argc, char** argv) {
                 S_look = req_df2 ? std::min(S, df2_serve_win_cap) : std::min(S, S_mtp_narrow);
                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
             }
+            spec_skip.reset();   // STRATA_SPEC_SKIP: consecutive rounds mean consecutive inside this request
             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
                 std::printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
                 continue;
@@ -25357,9 +25386,25 @@ int main(int argc, char** argv) {
                 }
 #endif
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
-                const bool drafted = !draft_on || eos || produced_n >= cap_now() ||
-                                     (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
-                                                                               nullptr, gated_proposal ? &generation : nullptr));
+                // STRATA_SPEC_SKIP: see the CLI loop: the next window is one row by the cost rule already, so its draft round is
+                // not run; the drafter's K/V still catches this round's committed rows up, and a draft follows every
+                // kSpecSkipReprobe rounds.
+                const bool spec_skip_round = spec_cost && spec_skip.skip() && use_mtp && !req_df2 && draft_on && !gated_proposal &&
+                                             o.suffix_draft <= 0 && o.lookup_chain <= 0 && !merged && !initial_round && !eos &&
+                                             produced_n < cap_now() && !(ss.ple.ready() && ss.ple.table != nullptr);
+                bool drafted;
+                if (spec_skip_round) {
+                    drafted = mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false);
+                    spec_skip.skipped();
+                } else {
+                    drafted = !draft_on || eos || produced_n >= cap_now() ||
+                              (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
+                                                                                         nullptr, gated_proposal ? &generation : nullptr));
+                    if (draft_on && use_mtp && !req_df2 && !gated_proposal && !eos && produced_n < cap_now()) {
+                        spec_skip.probed();
+                        spec_skip.observe(chain_rows);
+                    }
+                }
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -27337,6 +27382,7 @@ int main(int argc, char** argv) {
         auto source_policy = policy;   // this generation's: committed outcomes only (observe_committed)
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // STRATA_SPEC_COST: the window the cost-aware rule kept in the MTP chain just drafted
+        SpecSkipGate spec_skip;   // STRATA_SPEC_SKIP: no draft round while the cost rule keeps one row
         if (const char* tab = std::getenv("STRATA_SPEC_COST_TABLE"); spec_cost && tab != nullptr && tab[0] != '\0') {
             // "T1,T2,..;T1,T2,..;T1,..": the row costs of the 3 context buckets (< 6K, < 24K, longer); one list seeds the first
             double ms[strata::spec::DraftPolicy::kMaxT] = {};
@@ -27793,7 +27839,24 @@ int main(int argc, char** argv) {
             }
             generation = {};
             const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
-            const bool drafted = !draft_on || (int64_t) produced.size() >= max_new || draft_next(T, a);
+            // STRATA_SPEC_SKIP: the cost rule already kept one row for the next window, so no draft round is run for it; the
+            // drafter's K/V still catches this round's committed rows up (the draft round would have done that), and a draft
+            // follows every kSpecSkipReprobe rounds.  Not where the draft is consumed (the gated packet, a suffix or lookup
+            // draft) or where it also reads the next window's PLE rows ahead.
+            const bool spec_skip_round = spec_cost && spec_skip.skip() && use_mtp && !spec_uses_df2 && draft_on &&
+                                         !gated_proposal && o.suffix_draft <= 0 && o.lookup_chain <= 0 && t_cycle.empty() &&
+                                         !initial_round && !(ss.ple.ready() && ss.ple.table != nullptr);
+            bool drafted;
+            if (spec_skip_round) {
+                drafted = mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false);
+                spec_skip.skipped();
+            } else {
+                drafted = !draft_on || (int64_t) produced.size() >= max_new || draft_next(T, a);
+                if (draft_on && use_mtp && !spec_uses_df2 && !gated_proposal) {   // this round's own chain decision
+                    spec_skip.probed();
+                    spec_skip.observe(chain_rows);
+                }
+            }
 #if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             if (ubtree_mode > 0 && ubtree_mode != 4 && use_df2 && initial_round && drafted && draft_on) {
                 const double e0 = strata::spec::UbTreeRegimeGate::expected_linear_al(

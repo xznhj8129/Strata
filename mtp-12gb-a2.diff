@@ -1,0 +1,866 @@
+diff --git a/docs/Q4LITE_DRAFT_VOCAB.md b/docs/Q4LITE_DRAFT_VOCAB.md
+new file mode 100644
+index 000000000..dc1dc1a2b
+--- /dev/null
++++ b/docs/Q4LITE_DRAFT_VOCAB.md
+@@ -0,0 +1,46 @@
++# Sparse MTP Draft Vocabulary in `strata-q4-lite` (`--draft-vocab`, opt-in)
++
++This guide explains how to restrict the `strata-q4-lite` MTP drafter's `lm_head` projection to an arbitrary subset of token IDs via `--draft-vocab`, and documents the `--mtp-vocab` file-form `S8_K` fix. It is intended for developers and advanced users tuning speculative decoding on non-English or domain-specific workloads.
++
++## Quick start
++
++Use one of the shipped presets under `terminal/data/draft_vocab*.bin` (or build a custom list of unique little-endian `uint32_t` token IDs `< V` with `terminal/tools/draft_vocab.py`) and pass it to `strata-q4-lite` with an execution mode flag such as `--serve` (or `--ids ... --gen 128` for offline greedy generation):
++
++```sh
++strata-q4-lite \
++  --model Qwen4-35B-A3B-Compact.strata \
++  --ple-gguf Qwen4-35B-A3B-PLE-Q4.gguf \
++  --mtp Qwen4-35B-A3B-MTP.strata \
++  --draft-vocab terminal/data/draft_vocab.bin \
++  --spec 2 --max-ctx 131072 --vram-reserve 1800 \
++  --serve
++```
++
++Without `--draft-vocab` or an explicit `--mtp-vocab`, default MTP behavior is unchanged from `0.1.77`: packed `S8_K` runs use the 65,536-row prefix, while unpacked file-form `S8_K` runs (when experts spill to host RAM with `experts_host > 0`, tight VRAM skips packing, or `STRATA_Q4_NO_PACK` / `STRATA_Q4_NO_PACKED=1` is set) stay on the full 248K vocabulary so multilingual/CJK acceptance does not regress. Passing `--mtp-vocab N` explicitly (`0` = full vocabulary) now activates the zero-repack file-form `S8_K` prefix instead of falling back to 248K.
++
++## Options and file format
++
++| Option | Default | Effect |
++| --- | --- | --- |
++| `--draft-vocab PATH` (`--mtp-draft-vocab PATH`) | off | Loads a raw little-endian `uint32_t` array of unique token IDs (`id < V`) and projects only those rows of the `S8_K` target `lm_head` during MTP drafting. Cannot be combined with `--mtp-screen`. |
++| `--mtp-vocab N` | `65536` | Projects the first `N` rows of `lm_head` (`0` = full vocabulary). Applies by default on packed `S8_K`; when passed explicitly, also applies on zero-repack file-form `S8_K` whenever packed copies are absent (`experts_host > 0`, tight VRAM, or `STRATA_Q4_NO_PACK` / `STRATA_Q4_NO_PACKED=1`). |
++
++- **Binary format:** contiguous `uint32_t` little-endian token IDs (compatible with the shipped `terminal/data/draft_vocab*.bin` files and `terminal/tools/draft_vocab.py`). File size must be a positive multiple of 4 bytes and at most `4 * V` bytes; all IDs are validated to be unique and `< V` before H2D upload.
++- **Zero-repack VRAM footprint:** indexed kernels (`gemv_s8_split_indexed` for packed `S8_K`, `gemv_s8f_indexed` for file-form `S8_K`) read directly from the target model's existing `lm_head` weights, using only `4 * n_ids` bytes of device index memory (`~0.17 MiB` for 44,259 tokens) instead of gathering and repacking a `~92 MiB` draft head copy.
++- **Exactness:** the target model always verifies every drafted token against its full vocabulary, so greedy speculative decoding remains bit-identical (`IDENTICAL` token stream) to plain decode.
++
++## Measurements
++
++> **Measured on:** NVIDIA RTX 5060 Ti 16 GiB (`sm_120a`), Linux x86_64, CUDA 13.5, `Qwen4-35B-A3B-Compact.strata` + `Qwen4-35B-A3B-MTP.strata`, Strata `0.2.28`, `--spec 2 --temp 0 --seed 42 --gen 256 --vram-reserve 1800 --max-tokens 256`.
++
++| Workload | Baseline (`--mtp-vocab 65536` / `248K`) | With `--draft-vocab` (44,259 IDs) | Result |
++| --- | --- | --- | --- |
++| English code prompt (`K=2`) | `119.90 tok/s` (`65K`) | `125.04 tok/s` (`+4.3%`) | `1 / 1 IDENTICAL` |
++| PT-BR + Rust prompt (`K=2`) | `103.23 tok/s` (`65K`) / `96.0 tok/s` (`248K`) | `107.53 tok/s` (`+4.2%` vs `65K`, `+12.0%` vs `248K`) | `1 / 1 IDENTICAL` |
++| Pure PT-BR output (high `>= 65,536` token share) | `65K` / `248K` (relative only; raw `tok/s` not logged) | `+11.1%` vs `65K` / `+14.3%..+20.8%` vs `248K` | `1 / 1 IDENTICAL` |
++
++## Limits
++
++- Choosing an overly narrow draft list can reduce draft acceptance on out-of-domain prompts (for example, omitting low-frequency English reasoning tokens reduces English chain-of-thought step-1 acceptance); `--draft-vocab` is therefore strictly opt-in.
++- On GPUs with `< 20 GiB` VRAM, `--embed-host` defaults to host RAM (`embed_on_host`), so the MTP drafter caches only the first `65,536` embedding rows on GPU and clamps drafter input token IDs `>= 65,536` to token `0` unless `--embed-host off` is passed (greedy output stays bit-identical via target verification, though high-ID draft acceptance can drop when embeddings stay on host).
++- Requires an `S8_K` target `lm_head` with `cols % 256 == 0`. When packed `S8_K` copies are absent, the file-form `S8_K` path requires `STRATA_Q4_D_S8F` to remain enabled (setting `STRATA_Q4_D_S8F=0` disables it).
+diff --git a/docs/README.md b/docs/README.md
+index 3c8e0f1bb..652edfbbf 100644
+--- a/docs/README.md
++++ b/docs/README.md
+@@ -37,6 +37,7 @@ Use the guide for your GPU and operating system. Model and feature support can d
+ - [Community benchmarks](COMMUNITY_BENCHMARKS.md) and the [standard benchmark protocol](BENCHMARK_PROTOCOL.md)
+ - [How the engine works](HOW_IT_WORKS.md), [technical reference](DETAILS.md) and [Terminal reference](TERMINAL.md)
+ - [KVA: approximate prompt processing for the late layers (experimental, opt-in)](KVA.md)
++- [Sparse MTP draft vocabulary in `strata-q4-lite` (`--draft-vocab`, opt-in)](Q4LITE_DRAFT_VOCAB.md)
+ - [App development](../app/host/README.md) and [packaging](../tools/packaging/README.md)
+ 
+ ## AI tools and media
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 9f06c01b5..b756d65d7 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -3680,6 +3680,33 @@ private:
+     int configured_;
+ };
+ 
++// STRATA_SPEC_SKIP=K (opt-in, needs STRATA_SPEC_COST=1): after the cost rule has kept a one-row MTP window K rounds in a row, the
++// following rounds run no draft at all - one row is verified instead, and the drafter's K/V still catches the committed row up - and
++// the draft is re-probed every kSpecSkipReprobe rounds, so a change of content puts the drafter back to work.  A draft round pays the
++// layer's rest (router, experts, head) even when its window is one row; this gate saves that while the window is one row anyway.
++// Skipping is not allowed where the round's draft is still consumed: a gated proposal (its packet), a suffix or lookup draft (its
++// first token is the agreement test and the chain's tail), or an MTP round that also reads the next window's PLE rows ahead.
++class SpecSkipGate {
++public:
++    SpecSkipGate() {
++        if (const char* v = std::getenv("STRATA_SPEC_SKIP"); v != nullptr && v[0] != '\0') rounds_ = std::max(0, std::atoi(v));
++    }
++    bool on() const { return rounds_ > 0; }
++    void observe(int chain_rows) {   // the rows the cost rule kept in the draft round that just ran
++        if (chain_rows != 1 || !on()) { streak_ = 0; since_probe_ = 0; return; }
++        ++streak_;
++    }
++    bool skip() const { return on() && streak_ >= rounds_ && since_probe_ < kReprobe - 1; }
++    void skipped() { ++since_probe_; }
++    void probed() { since_probe_ = 0; }
++    void reset() { streak_ = 0; since_probe_ = 0; }
++private:
++    static constexpr int kReprobe = 16;   // one draft round this often, however long the one-row streak runs
++    int rounds_ = 0;                      // K; 0 = off
++    int streak_ = 0;                      // consecutive draft rounds whose cost rule kept one row
++    int since_probe_ = 0;                 // draft rounds skipped since the last probe
++};
++
+ // Prepare one gated window from the last successful producer result. Context room
+ // is fixed before consulting D; the producer was already capped before drawing.
+ // No max_new/output-cap shortening: the ordinary emission loop owns that limit.
+@@ -17890,6 +17917,7 @@ int main(int argc, char** argv) {
+         const bool spec_cost = [] { const char* v = std::getenv("STRATA_SPEC_COST"); return v != nullptr && v[0] == '1'; }();   // cost-aware MTP window (A/B arm)
+         strata::spec::DraftPolicy::ChainState chain_st;
+         int chain_rows = 1;   // the window the cost-aware rule kept in the MTP chain just drafted
++        SpecSkipGate spec_skip;   // STRATA_SPEC_SKIP: no draft round while the cost rule keeps one row (reset per request)
+         policy.set_robust(spec_cost);
+         if (spec_cost && use_mtp)
+             mtp.set_chain_rule([&](int idx, float pj) {
+@@ -20907,6 +20935,7 @@ int main(int argc, char** argv) {
+                 S_look = req_df2 ? std::min(S, df2_serve_win_cap) : std::min(S, S_mtp_narrow);
+                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
+             }
++            spec_skip.reset();   // STRATA_SPEC_SKIP: consecutive rounds mean consecutive inside this request
+             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
+                 std::printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
+                 continue;
+@@ -25357,9 +25386,25 @@ int main(int argc, char** argv) {
+                 }
+ #endif
+                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
+-                const bool drafted = !draft_on || eos || produced_n >= cap_now() ||
+-                                     (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
+-                                                                               nullptr, gated_proposal ? &generation : nullptr));
++                // STRATA_SPEC_SKIP: see the CLI loop: the next window is one row by the cost rule already, so its draft round is
++                // not run; the drafter's K/V still catches this round's committed rows up, and a draft follows every
++                // kSpecSkipReprobe rounds.
++                const bool spec_skip_round = spec_cost && spec_skip.skip() && use_mtp && !req_df2 && draft_on && !gated_proposal &&
++                                             o.suffix_draft <= 0 && o.lookup_chain <= 0 && !merged && !initial_round && !eos &&
++                                             produced_n < cap_now() && !(ss.ple.ready() && ss.ple.table != nullptr);
++                bool drafted;
++                if (spec_skip_round) {
++                    drafted = mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false);
++                    spec_skip.skipped();
++                } else {
++                    drafted = !draft_on || eos || produced_n >= cap_now() ||
++                              (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
++                                                                                         nullptr, gated_proposal ? &generation : nullptr));
++                    if (draft_on && use_mtp && !req_df2 && !gated_proposal && !eos && produced_n < cap_now()) {
++                        spec_skip.probed();
++                        spec_skip.observe(chain_rows);
++                    }
++                }
+                 {
+                     const Clock::time_point tw3 = Clock::now();
+                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
+@@ -27337,6 +27382,7 @@ int main(int argc, char** argv) {
+         auto source_policy = policy;   // this generation's: committed outcomes only (observe_committed)
+         strata::spec::DraftPolicy::ChainState chain_st;
+         int chain_rows = 1;   // STRATA_SPEC_COST: the window the cost-aware rule kept in the MTP chain just drafted
++        SpecSkipGate spec_skip;   // STRATA_SPEC_SKIP: no draft round while the cost rule keeps one row
+         if (const char* tab = std::getenv("STRATA_SPEC_COST_TABLE"); spec_cost && tab != nullptr && tab[0] != '\0') {
+             // "T1,T2,..;T1,T2,..;T1,..": the row costs of the 3 context buckets (< 6K, < 24K, longer); one list seeds the first
+             double ms[strata::spec::DraftPolicy::kMaxT] = {};
+@@ -27793,7 +27839,24 @@ int main(int argc, char** argv) {
+             }
+             generation = {};
+             const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
+-            const bool drafted = !draft_on || (int64_t) produced.size() >= max_new || draft_next(T, a);
++            // STRATA_SPEC_SKIP: the cost rule already kept one row for the next window, so no draft round is run for it; the
++            // drafter's K/V still catches this round's committed rows up (the draft round would have done that), and a draft
++            // follows every kSpecSkipReprobe rounds.  Not where the draft is consumed (the gated packet, a suffix or lookup
++            // draft) or where it also reads the next window's PLE rows ahead.
++            const bool spec_skip_round = spec_cost && spec_skip.skip() && use_mtp && !spec_uses_df2 && draft_on &&
++                                         !gated_proposal && o.suffix_draft <= 0 && o.lookup_chain <= 0 && t_cycle.empty() &&
++                                         !initial_round && !(ss.ple.ready() && ss.ple.table != nullptr);
++            bool drafted;
++            if (spec_skip_round) {
++                drafted = mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false);
++                spec_skip.skipped();
++            } else {
++                drafted = !draft_on || (int64_t) produced.size() >= max_new || draft_next(T, a);
++                if (draft_on && use_mtp && !spec_uses_df2 && !gated_proposal) {   // this round's own chain decision
++                    spec_skip.probed();
++                    spec_skip.observe(chain_rows);
++                }
++            }
+ #if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+             if (ubtree_mode > 0 && ubtree_mode != 4 && use_df2 && initial_round && drafted && draft_on) {
+                 const double e0 = strata::spec::UbTreeRegimeGate::expected_linear_al(
+diff --git a/engine/src/q4lite/q4_gemv.cu b/engine/src/q4lite/q4_gemv.cu
+index 88dcc3779..b42670416 100644
+--- a/engine/src/q4lite/q4_gemv.cu
++++ b/engine/src/q4lite/q4_gemv.cu
+@@ -470,6 +470,151 @@ void launch_swiglu2(const int8_t* qg, const float* epg, const int8_t* qu, const
+     else k_s8_swiglu2<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(qg, epg, qu, epu, rows, K, x, out, out_stride, nv);
+ }
+ 
++
++template <int WPR, int UNR, int NT>
++__global__ void __launch_bounds__(128) k_s8_split_idx(const int8_t* __restrict__ q, const float* __restrict__ ep, const int* __restrict__ row_ids, int n_rows, int K,
++                                                      const float* __restrict__ x, float* __restrict__ out, int out_stride) {
++    constexpr int RPB = 4 / WPR;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int row_in_block = warp / WPR, part = warp % WPR;
++    const int lrow = blockIdx.x * RPB + row_in_block;
++    const int nsb = K >> 8;
++    float acc[NT];
++#pragma unroll
++    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
++    if (lrow < n_rows) {
++        const int row = row_ids[lrow];
++        const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
++        const int8_t* qr = q + static_cast<size_t>(row) * K;
++        const float* er = ep + static_cast<size_t>(row) * (K >> 6);
++#pragma unroll UNR
++        for (int sb = part; sb < nsb; sb += WPR) {
++            const float eff = er[sb * 4 + g];
++            const uint2 w = *reinterpret_cast<const uint2*>(qr + sb * 256 + idx0);
++            const uint32_t ww[2] = {w.x, w.y};
++#pragma unroll
++            for (int t = 0; t < NT; ++t) {
++                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
++                const float4 xa = xp[0], xb = xp[1];
++                const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
++                float s = 0.0f;
++#pragma unroll
++                for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
++                acc[t] += eff * s;
++            }
++        }
++    }
++#pragma unroll
++    for (int t = 0; t < NT; ++t)
++#pragma unroll
++        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
++    if (WPR == 1) {
++        if (lane == 0 && lrow < n_rows)
++#pragma unroll
++            for (int t = 0; t < NT; ++t) out[static_cast<size_t>(t) * out_stride + lrow] = acc[t];
++    } else {
++        __shared__ float part_sum[4][NT];
++#pragma unroll
++        for (int t = 0; t < NT; ++t)
++            if (lane == 0) part_sum[warp][t] = acc[t];
++        __syncthreads();
++        if (lane == 0 && part == 0 && lrow < n_rows) {
++#pragma unroll
++            for (int t = 0; t < NT; ++t) {
++                float r = part_sum[warp][t];
++#pragma unroll
++                for (int p = 1; p < WPR; ++p) r += part_sum[warp + p][t];
++                out[static_cast<size_t>(t) * out_stride + lrow] = r;
++            }
++        }
++    }
++}
++
++template <int WPR, int UNR, int NT>
++__global__ void __launch_bounds__(128) k_s8f_split_idx(const uint8_t* __restrict__ W, const int* __restrict__ row_ids, int n_rows, int K,
++                                                       const float* __restrict__ x, float* __restrict__ out, int out_stride) {
++    constexpr int RPB = 4 / WPR;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int row_in_block = warp / WPR, part = warp % WPR;
++    const int lrow = blockIdx.x * RPB + row_in_block;
++    const int nsb = K >> 8;
++    float acc[NT];
++#pragma unroll
++    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
++    if (lrow < n_rows) {
++        const int row = row_ids[lrow];
++        const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
++        const uint8_t* wr = W + static_cast<size_t>(row) * nsb * 262;
++#pragma unroll UNR
++        for (int sb = part; sb < nsb; sb += WPR) {
++            const uint8_t* sbp = wr + static_cast<size_t>(sb) * 262;
++            const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
++            const float eff = Dh * (static_cast<float>(sbp[2 + g]) / 255.0f);
++            const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
++            const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
++            uint32_t ww[2];
++            if (a & 2) {
++                const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2];
++                ww[0] = __funnelshift_r(w0, w1, 16);
++                ww[1] = __funnelshift_r(w1, w2, 16);
++            } else {
++                ww[0] = wp[0];
++                ww[1] = wp[1];
++            }
++#pragma unroll
++            for (int t = 0; t < NT; ++t) {
++                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
++                const float4 xa = xp[0], xb = xp[1];
++                const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
++                float s = 0.0f;
++#pragma unroll
++                for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
++                acc[t] += eff * s;
++            }
++        }
++    }
++#pragma unroll
++    for (int t = 0; t < NT; ++t)
++#pragma unroll
++        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
++    if (WPR == 1) {
++        if (lane == 0 && lrow < n_rows)
++#pragma unroll
++            for (int t = 0; t < NT; ++t) out[static_cast<size_t>(t) * out_stride + lrow] = acc[t];
++    } else {
++        __shared__ float part_sum[4][NT];
++#pragma unroll
++        for (int t = 0; t < NT; ++t)
++            if (lane == 0) part_sum[warp][t] = acc[t];
++        __syncthreads();
++        if (lane == 0 && part == 0 && lrow < n_rows) {
++#pragma unroll
++            for (int t = 0; t < NT; ++t) {
++                float r = part_sum[warp][t];
++#pragma unroll
++                for (int p = 1; p < WPR; ++p) r += part_sum[warp + p][t];
++                out[static_cast<size_t>(t) * out_stride + lrow] = r;
++            }
++        }
++    }
++}
++
++template <int NT>
++void launch_idx(const int8_t* q, const float* ep, const int* row_ids, int n_rows, int K, const float* x, float* out, int out_stride, cudaStream_t s) {
++    const int nsb = K >> 8;
++    if (nsb >= 16) k_s8_split_idx<4, 8, NT><<<n_rows, 128, 0, s>>>(q, ep, row_ids, n_rows, K, x, out, out_stride);
++    else if (nsb >= 4) k_s8_split_idx<2, 8, NT><<<(n_rows + 1) / 2, 128, 0, s>>>(q, ep, row_ids, n_rows, K, x, out, out_stride);
++    else k_s8_split_idx<1, 4, NT><<<(n_rows + 3) / 4, 128, 0, s>>>(q, ep, row_ids, n_rows, K, x, out, out_stride);
++}
++
++template <int NT>
++void launch_f_idx(const uint8_t* W, const int* row_ids, int n_rows, int K, const float* x, float* out, int out_stride, cudaStream_t s) {
++    const int nsb = K >> 8;
++    if (nsb >= 16) k_s8f_split_idx<4, 8, NT><<<n_rows, 128, 0, s>>>(W, row_ids, n_rows, K, x, out, out_stride);
++    else if (nsb >= 4) k_s8f_split_idx<2, 8, NT><<<(n_rows + 1) / 2, 128, 0, s>>>(W, row_ids, n_rows, K, x, out, out_stride);
++    else k_s8f_split_idx<1, 4, NT><<<(n_rows + 3) / 4, 128, 0, s>>>(W, row_ids, n_rows, K, x, out, out_stride);
++}
++
+ }  // namespace
+ 
+ void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+@@ -535,4 +680,35 @@ void gemv2_swiglu_s8_split(const int8_t* qg, const float* epg, const int8_t* qu,
+     }
+ }
+ 
++
++void gemv_s8_split_indexed(const int8_t* q, const float* ep, const int* row_ids, int n_rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
++    if (n_rows <= 0 || N <= 0) return;
++    for (int t0 = 0; t0 < N; t0 += 4) {
++        const int nt = (N - t0) < 4 ? (N - t0) : 4;
++        const float* xt = x + static_cast<size_t>(t0) * K;
++        float* ot = out + static_cast<size_t>(t0) * out_stride;
++        switch (nt) {
++            case 1: launch_idx<1>(q, ep, row_ids, n_rows, K, xt, ot, out_stride, s); break;
++            case 2: launch_idx<2>(q, ep, row_ids, n_rows, K, xt, ot, out_stride, s); break;
++            case 3: launch_idx<3>(q, ep, row_ids, n_rows, K, xt, ot, out_stride, s); break;
++            default: launch_idx<4>(q, ep, row_ids, n_rows, K, xt, ot, out_stride, s); break;
++        }
++    }
++}
++
++void gemv_s8f_indexed(const uint8_t* W, const int* row_ids, int n_rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
++    if (n_rows <= 0 || N <= 0) return;
++    for (int t0 = 0; t0 < N; t0 += 4) {
++        const int nt = (N - t0) < 4 ? (N - t0) : 4;
++        const float* xt = x + static_cast<size_t>(t0) * K;
++        float* ot = out + static_cast<size_t>(t0) * out_stride;
++        switch (nt) {
++            case 1: launch_f_idx<1>(W, row_ids, n_rows, K, xt, ot, out_stride, s); break;
++            case 2: launch_f_idx<2>(W, row_ids, n_rows, K, xt, ot, out_stride, s); break;
++            case 3: launch_f_idx<3>(W, row_ids, n_rows, K, xt, ot, out_stride, s); break;
++            default: launch_f_idx<4>(W, row_ids, n_rows, K, xt, ot, out_stride, s); break;
++        }
++    }
++}
++
+ }  // namespace strata::q4lite::gpu
+diff --git a/engine/src/q4lite/q4_gemv.hpp b/engine/src/q4lite/q4_gemv.hpp
+index db82c12b0..ff6803cc9 100644
+--- a/engine/src/q4lite/q4_gemv.hpp
++++ b/engine/src/q4lite/q4_gemv.hpp
+@@ -15,5 +15,8 @@ void gemv2_swiglu_s8_split(const int8_t* qg, const float* epg, const int8_t* qu,
+ 
+ // the same over the file form of an S8_K matrix (262-byte superblocks), bit-identical to gemv_s8_split of the packed copy; N = 1..4, K % 256 == 0
+ void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
++// Indexed row-subset variants for sparse --draft-vocab (row_ids[n_rows] on device, 0 <= row_ids[i] < full_rows); N = 1..4, K % 256 == 0.
++void gemv_s8_split_indexed(const int8_t* q, const float* ep, const int* row_ids, int n_rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
++void gemv_s8f_indexed(const uint8_t* W, const int* row_ids, int n_rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
+ 
+ }  // namespace strata::q4lite::gpu
+diff --git a/engine/src/q4lite/q4_main.cpp b/engine/src/q4lite/q4_main.cpp
+index cd9573ec0..3f3d1fea8 100644
+--- a/engine/src/q4lite/q4_main.cpp
++++ b/engine/src/q4lite/q4_main.cpp
+@@ -75,6 +75,7 @@ struct Opts {
+     bool draft_cap_set = false, spec_set = false;
+     float temp = 0.0f, top_p = 1.0f; int top_k = 64; uint64_t seed = 0; int mtp_screen = -1;   // -1 = auto when STRATA_Q4_ARCH=1/STRATA_Q4_SCREEN_AUTO=1, 0 = off, 1 = forced on
+     int mtp_vocab = 65536;
++    bool mtp_vocab_set = false;
+     int lookup_cons = 0;                // --lookup-cons N: consensus lookup (needs --lookup), a single occurrence needs an N-token match
+     float mtp_conf = 0.0f;              // --mtp-conf TAU: windows keep the MTP drafts while the product of the head's top-1 probabilities is >= TAU
+     int mtp_tail = 0;                   // --mtp-tail T: drafter refresh of the last T kept rows only
+@@ -208,7 +209,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
+         else if (a == "--spec") { o.spec = std::atoi(next()); o.spec_set = true; }
+         else if (a == "--spec-eager") o.spec_eager = true;
+         else if (a == "--spec-host") o.spec_host = true;   // the host-accept (sampling) cycle even for temperature 0: the test of the sampling path
+-        else if (a == "--mtp-vocab") o.mtp_vocab = std::atoi(next());
++        else if (a == "--mtp-vocab") { o.mtp_vocab = std::atoi(next()); o.mtp_vocab_set = true; }
+         else if (a == "--mtp-tail") o.mtp_tail = std::atoi(next());
+         else if (a == "--mtp-conf") o.mtp_conf = static_cast<float>(std::atof(next()));
+         else if (a == "--lookup-cons") o.lookup_cons = std::atoi(next());
+@@ -751,9 +752,9 @@ int main(int argc, char** argv) {
+         if (!mtp.load(mf, o.device, err)) { std::fprintf(stderr, "MTP load: %s\n", err.c_str()); return 1; }
+         if (!mtp.init(model, eo, eng.stream(), err)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
+         mtp.profile = eo.profile;
+-        mtp.set_head_rows(o.mtp_vocab);
+         if (o.mtp_tail > 0 && !mtp.set_tail(o.mtp_tail, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
+         else if (halo && o.mtp_tail == 0 && halo_q4_env_sub("STRATA_HALO_Q4_MTP_TAIL", true) && !mtp.set_tail(4, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
++        if (o.mtp_screen == 1 && !o.draft_vocab.empty()) { std::fprintf(stderr, "cannot combine --mtp-screen and --draft-vocab\n"); return 2; }
+         const bool has_screen = f.man().find2("top64k_screen_ids_i32") != nullptr && f.man().find2("dfly_screen_head_s4k") != nullptr;
+         const bool no_screen_env = std::getenv("STRATA_Q4_NO_SCREEN") && std::getenv("STRATA_Q4_NO_SCREEN")[0] == '1';
+ #if defined(STRATA_USE_HIP)
+@@ -764,13 +765,27 @@ int main(int argc, char** argv) {
+         const bool auto_screen = (strata::core::q4_arch_env_set("STRATA_Q4_SCREEN_AUTO")
+                                      ? strata::core::q4_arch_env_on("STRATA_Q4_SCREEN_AUTO")
+                                      : (strata::core::q4_arch_fast() && auto_screen_dflt)) && !no_screen_env;
+-        const bool want_screen = (o.mtp_screen == 1) || (o.mtp_screen < 0 && has_screen && auto_screen);
++        const bool want_screen = (o.mtp_screen == 1) || (o.mtp_screen < 0 && o.draft_vocab.empty() && has_screen && auto_screen);
++        bool custom_head = false;
+         if (want_screen) {
+             if (!mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
++            custom_head = true;
++        } else if (!o.draft_vocab.empty()) {
++            if (mtp.load_draft_vocab(o.draft_vocab, err)) {
++                custom_head = true;
++            } else if (want_df2) {
++                std::fprintf(stderr, "MTP draft-vocab: %s (falling back to --mtp-vocab %d while DFlash2 is enabled)\n", err.c_str(), o.mtp_vocab);
++                err.clear();
++            } else {
++                std::fprintf(stderr, "MTP draft-vocab: %s\n", err.c_str());
++                return 1;
++            }
+         } else if (o.mtp_screen != 0 && halo && halo_q4_env_sub("STRATA_HALO_Q4_SCREEN", false)) {
+             std::string serr;
+-            if (!mtp.load_screen(f, serr)) std::fprintf(stderr, "MTP screen: %s (using sub-row file-form head)\n", serr.c_str());
++            if (mtp.load_screen(f, serr)) custom_head = true;
++            else std::fprintf(stderr, "MTP screen: %s (using sub-row file-form head)\n", serr.c_str());
+         }
++        if (!custom_head) mtp.set_head_rows(o.mtp_vocab, o.mtp_vocab_set);
+         std::printf("%s\n", mtp.report().c_str());
+     }
+     Q4Dflash2 df2;
+diff --git a/engine/src/q4lite/q4_model.cu b/engine/src/q4lite/q4_model.cu
+index 325448a43..2ed71980c 100644
+--- a/engine/src/q4lite/q4_model.cu
++++ b/engine/src/q4lite/q4_model.cu
+@@ -400,19 +400,25 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
+         add(L.moe.sh_down);
+         add(L.ple.key); add(L.ple.value);
+     }
++    // One allocation for every copy. cudaMalloc rounds each call up to the driver's block size, so a call per matrix (365 of them on
++    // Qwen4-35B-A3B) took 1908 MiB of the card for 1470 MiB of copies (RTX 5090, driver 580.196): the card was left with less than
++    // keep_free, and the MTP drafter, allocated after this, ran out of memory.
++    auto al = [](uint64_t x) { return (x + 255) & ~uint64_t(255); };
+     uint64_t need = 0;
+-    for (DevMat* m : mats) need += static_cast<uint64_t>(m->rows) * m->cols + static_cast<uint64_t>(m->rows) * (m->cols / 64) * 4;
++    for (DevMat* m : mats) need += al(static_cast<uint64_t>(m->rows) * m->cols) + al(static_cast<uint64_t>(m->rows) * (m->cols / 64) * 4);
+     size_t freeb = 0, totalb = 0;
+     freeb = static_cast<size_t>(q4_free_device_bytes(device_, nullptr)); (void)totalb;
+-    if (need + keep_free > freeb) return true;   // not enough room: the plain S8_K GEMV stays
++    if (mats.empty() || need + keep_free > freeb) return true;   // not enough room: the plain S8_K GEMV stays
++    void* buf = nullptr;
++    cudaError_t e = cudaMalloc(&buf, need);
++    if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (packed S8_K)"); return false; }
++    packed_bufs_.push_back(buf);
++    uint8_t* cur = static_cast<uint8_t*>(buf);
+     for (DevMat* m : mats) {
+         const size_t qb = static_cast<size_t>(m->rows) * m->cols, eb = static_cast<size_t>(m->rows) * (m->cols / 64) * 4;
+-        void* buf = nullptr;
+-        cudaError_t e = cudaMalloc(&buf, qb + eb);
+-        if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (packed S8_K)"); return false; }
+-        packed_bufs_.push_back(buf);
+-        int8_t* q = static_cast<int8_t*>(buf);
+-        float* ep = reinterpret_cast<float*>(static_cast<uint8_t*>(buf) + qb);
++        int8_t* q = reinterpret_cast<int8_t*>(cur);
++        float* ep = reinterpret_cast<float*>(cur + al(qb));
++        cur += al(qb) + al(eb);
+         ling32::gpu::repack_s8(m->p, m->rows, m->cols, q, ep, 0);
+         m->qp = q;
+         m->ep = ep;
+diff --git a/engine/src/q4lite/q4_mtp.cu b/engine/src/q4lite/q4_mtp.cu
+index 452c1cf4a..c6a088f88 100644
+--- a/engine/src/q4lite/q4_mtp.cu
++++ b/engine/src/q4lite/q4_mtp.cu
+@@ -4,6 +4,7 @@
+ 
+ #include "q4_attn.hpp"
+ #include "q4_bw.hpp"
++#include "q4_gemv.hpp"
+ #include "q4_glue.hpp"
+ #include "q4_moe.hpp"
+ #include "q4_mtp_bw.hpp"
+@@ -26,6 +27,7 @@
+ #include <cmath>
+ #include <cstdio>
+ #include <cstring>
++#include <fstream>
+ #include <functional>
+ #include <map>
+ #include <random>
+@@ -695,6 +697,7 @@ struct Q4Mtp::Impl {
+     int K = 2;
+     bool use_graphs = true;
+     int head_rows = 0;              // 0: the full vocabulary
++    bool head_rows_explicit = false;
+     // embed_tokens on the host (12 GB cards): the drafter keeps its own device copy of the first emb_rows rows (S8_K); other ids embed as id 0 (only the draft quality suffers)
+     uint8_t* emb_dev = nullptr;
+     int emb_rows = 0;
+@@ -705,6 +708,7 @@ struct Q4Mtp::Impl {
+     int* d_screen_idx = nullptr;
+     int screen_rows = 0;
+     bool use_screen = false;
++    int draft_mode = 0;             // 0: screen/off, 1: packed S8 indexed, 2: file-form S8 indexed
+     float* Rsel = nullptr;          // [hc*D] the drafter's residual streams of the selected row (input of the next draft step)
+     int *d_dr = nullptr, *d_dr2 = nullptr, *d_pn = nullptr, *d_pos = nullptr, *d_report = nullptr;
+     float* d_conf = nullptr;        // [8] the draft head's top-1 probability of each draft of the round (--mtp-conf)
+@@ -725,6 +729,19 @@ struct Q4Mtp::Impl {
+     int* d_aux = nullptr;           // [2]: position of the first tail row, rows kept among the T
+     int gstate_step[9] = {0}, gstate_ref[17] = {0};
+ 
++    void clear_graphs() {
++        for (cudaGraphExec_t& g : gstep) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
++        for (cudaGraphExec_t& g : gref) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
++        for (cudaGraphExec_t& g : gref_t) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
++        for (cudaGraphExec_t& g : ground) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
++        for (cudaGraphExec_t& g : ground_t) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
++        for (int& v : gstate_step) v = 0;
++        for (int& v : gstate_ref) v = 0;
++        for (int& v : gstate_ref_t) v = 0;
++        for (int& v : gstate_round) v = 0;
++        for (int& v : gstate_round_t) v = 0;
++    }
++
+     bool body(int n, const float* d_R, const int* ids_dev, int mode, int pos0, const int* keep_dev, int* d_tok_out, const std::function<void(const char*)>& sec, std::string& err);
+     bool draft_step_body(int j, cudaStream_t st, std::string& err);
+     bool draft_step(int j, std::string& err);
+@@ -1059,21 +1076,12 @@ void Q4Mtp::destroy() {
+     Impl& I = *p_;
+     cudaDeviceSynchronize();
+     if (I.have_gw) { gpu::grouped_free(I.gw); I.have_gw = false; }
+-    for (cudaGraphExec_t& g : I.gstep) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+-    for (cudaGraphExec_t& g : I.gref) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+-    for (cudaGraphExec_t& g : I.gref_t) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+-    for (cudaGraphExec_t& g : I.ground) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+-    for (cudaGraphExec_t& g : I.ground_t) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+-    for (int& v : I.gstate_ref_t) v = 0;
+-    for (int& v : I.gstate_round) v = 0;
+-    for (int& v : I.gstate_round_t) v = 0;
++    I.clear_graphs();
+     gpu::bw_mtp_free_shortlist_q4(I.shortlist_q4);
+     I.shortlist_q4_rows = 0;
+     gpu::bw_vhead_scratch_free(I.vhead_sc);
+     if (I.d_Rtail) { cudaFree(I.d_Rtail); I.d_Rtail = nullptr; }
+     I.tail = 0;
+-    for (int& v : I.gstate_step) v = 0;
+-    for (int& v : I.gstate_ref) v = 0;
+     if (I.head_q4_buf) { cudaFree(I.head_q4_buf); I.head_q4_buf = nullptr; }
+     if (I.head_q4_sc) { cudaFree(I.head_q4_sc); I.head_q4_sc = nullptr; }
+     I.head_q4 = MtpMat{};
+@@ -1086,6 +1094,8 @@ void Q4Mtp::destroy() {
+     if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
+     I.use_screen = false;
+     I.screen_rows = 0;
++    I.draft_mode = 0;
++    I.head_rows_explicit = false;
+     if (I.arena) { cudaFree(I.arena); I.arena = nullptr; }
+     if (I.warena) { cudaFree(I.warena); I.warena = nullptr; }
+     if (I.qarena) { cudaFree(I.qarena); I.qarena = nullptr; I.qarena_bytes = 0; }
+@@ -1112,8 +1122,15 @@ std::string Q4Mtp::report() const {
+     char b[256];
+     const double w_mib = (p_->warena_bytes + p_->qarena_bytes) / 1048576.0;
+     const char* fmt = p_->qarena_bytes == 0 ? (p_->use_q8_trunk ? "q8_g64" : (p_->mtp_bits == 16 ? "bf16" : "fp32")) : (p_->mtp_bits == 4 ? "Q4-MALL" : "Q8");
+-    std::snprintf(b, sizeof b, "MTP: weights %.1f MiB (%s), experts %.0f MiB, scratch + KV %.0f MiB%s, load %.1f s", w_mib, fmt, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
+-                  p_->use_screen ? ", screen head S4_K (64K)" : "", p_->load_seconds);
++    if (p_->use_screen && p_->draft_mode > 0) {
++        const char* dv = p_->draft_mode == 1 ? "indexed-s8p" : "indexed-s8f";
++        std::snprintf(b, sizeof b, "MTP: weights %.1f MiB (%s), experts %.0f MiB, scratch + KV %.0f MiB, draft-vocab %d (%s), load %.1f s",
++                      w_mib, fmt, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0, p_->screen_rows, dv, p_->load_seconds);
++    } else {
++        std::snprintf(b, sizeof b, "MTP: weights %.1f MiB (%s), experts %.0f MiB, scratch + KV %.0f MiB%s, load %.1f s",
++                      w_mib, fmt, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
++                      p_->use_screen ? ", screen head S4_K (64K)" : "", p_->load_seconds);
++    }
+     return b;
+ }
+ 
+@@ -1204,8 +1221,14 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
+         hc_read(fhc, Rsel, 1, false, x);
+         L::fwht128(x, xlast, 1, D, s);
+         if (use_screen && screen_rows > 0) {
+-            gemv_dense(screen, xlast, 1, lg, screen_rows, s);
+-            if (halo) {
++            if (draft_mode == 1) {
++                gpu::gemv_s8_split_indexed(tgt->head.qp, tgt->head.ep, d_screen_ids, screen_rows, tgt->head.cols, xlast, 1, lg, screen_rows, s);
++            } else if (draft_mode == 2) {
++                gpu::gemv_s8f_indexed(tgt->head.p, d_screen_ids, screen_rows, tgt->head.cols, xlast, 1, lg, screen_rows, s);
++            } else {
++                gemv_dense(screen, xlast, 1, lg, screen_rows, s);
++            }
++            if (halo && draft_mode == 0) {
+                 // STRATA_HALO_Q4: single-launch Wave32 Top-1 + Top-2 + min_p confidence gate (0 CPU syncs)
+                 gpu::screen_top2_minp_gate(lg, d_screen_ids, screen_rows, 0.0f, d_tok_out, tok2_dst, conf_dst, nullptr, s);
+             } else {
+@@ -1230,7 +1253,7 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
+             gemv_mtp(head_q4, head_q4.rows, D, xlast, 1, lg, s, q8tmp);
+             if (conf_dst) gpu::top1_prob(lg, head_q4.rows, conf_dst, s);
+             gpu::argmax_rows_q4(lg, 1, head_q4.rows, d_tok_out, 2048, s);
+-        } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
++        } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep && (tgt->head.cols & 255) == 0) {
+             // draft head over the first head_rows token ids only (the packed S8_K rows are contiguous): the lm_head read is the biggest part of a drafter pass
+             gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
+             if (conf_dst) gpu::top1_prob(lg, head_rows, conf_dst, s);
+@@ -1238,8 +1261,8 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
+         } else if (!conf_dst && tgt->vhead_bp.valid() && vhead_sc.arena != nullptr) {
+             // Blackwell lossless Bit-Plane S8_K full-vocab draft head (99.8% pruning)
+             gpu::bw_vhead_argmax(tgt->vhead_bp, vhead_sc, xlast, 1, d_tok_out, s);
+-        } else if ((gpu::rdna23_mtp_on(device) || halo) && head_rows > 0 && head_rows < c.V && tgt->head.p && tgt->head.code == 8 && (tgt->head.cols & 255) == 0) {
+-            // STRATA_RDNA23 / STRATA_HALO_Q4 (no packed S8_K copy): the draft head over the first head_rows token ids straight from the file-form S8_K (no tgt->head.qp)
++        } else if (((d_s8f_on() && head_rows_explicit) || gpu::rdna23_mtp_on(device) || halo) && head_rows > 0 && head_rows < c.V && tgt->head.p && tgt->head.code == 8 && (tgt->head.cols & 255) == 0) {
++            // file-form S8_K draft head over the first head_rows token ids (no packed S8_K copy)
+             gpu::gemv_s8f(tgt->head.p, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
+             if (conf_dst) gpu::top1_prob(lg, head_rows, conf_dst, s);
+             gpu::argmax_rows_q4(lg, 1, head_rows, d_tok_out, 2048, s);
+@@ -1311,8 +1334,9 @@ void Q4Mtp::Impl::build_head_q4(int rows) {
+     head_q4.bits = 4;
+ }
+ 
+-void Q4Mtp::set_head_rows(int n) {
++void Q4Mtp::set_head_rows(int n, bool explicit_flag) {
+     p_->head_rows = n;
++    p_->head_rows_explicit = explicit_flag;
+     p_->build_head_q4(n);
+ }
+ void Q4Mtp::set_need_conf(bool on) { p_->need_conf = on; }
+@@ -1345,11 +1369,74 @@ bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
+     I.screen.rows = rows;
+     I.screen.cols = I.c.D;
+     I.screen_rows = rows;
++    I.draft_mode = 0;
+     I.use_screen = true;
+     if (I.halo) std::printf("MTP screen head: %d / %d rows S4_K (%.2f MiB)\n", rows, full_rows, head_bytes / 1048576.0);
+     return true;
+ }
+ 
++
++bool Q4Mtp::load_draft_vocab(const std::string& path, std::string& err) {
++    Impl& I = *p_;
++    if (!I.tgt || !I.arena) { err = "load_draft_vocab before init"; return false; }
++    const int max_ids = std::min(I.c.V, I.tgt->head.rows);
++    if (max_ids <= 0 || I.c.D <= 0 || I.tgt->head.cols != I.c.D) {
++        err = "draft vocab: target lm_head shape mismatch";
++        return false;
++    }
++    std::ifstream f(path, std::ios::binary | std::ios::ate);
++    if (!f) { err = "cannot open draft vocab file: " + path; return false; }
++    const std::streamoff sz = f.tellg();
++    if (sz < 4 || (sz % 4) != 0) { err = "draft vocab file size must be a positive multiple of 4 bytes"; return false; }
++    if (sz / 4 > static_cast<std::streamoff>(max_ids)) { err = "draft vocab has more ids than target vocabulary"; return false; }
++    const int n_ids = static_cast<int>(sz / 4);
++    std::vector<uint32_t> raw(static_cast<size_t>(n_ids));
++    f.seekg(0, std::ios::beg);
++    if (!f.read(reinterpret_cast<char*>(raw.data()), sz)) { err = "failed to read draft vocab file: " + path; return false; }
++    std::vector<int> ids(static_cast<size_t>(n_ids));
++    std::vector<uint8_t> seen(static_cast<size_t>(max_ids), 0);
++    for (int i = 0; i < n_ids; ++i) {
++        if (raw[i] >= static_cast<uint32_t>(max_ids)) { err = "draft vocab id out of range [0, V)"; return false; }
++        if (seen[raw[i]]) { err = "draft vocab contains duplicate token id"; return false; }
++        seen[raw[i]] = 1;
++        ids[i] = static_cast<int>(raw[i]);
++    }
++    int mode = 0;
++    if (I.tgt->head.qp && I.tgt->head.ep && (I.tgt->head.cols % 256) == 0) mode = 1;
++    else if (I.tgt->head.p && I.tgt->head.code == 8 && (I.tgt->head.cols % 256) == 0) {
++        if (!d_s8f_on()) { err = "draft vocab file-form path disabled by STRATA_Q4_D_S8F=0"; return false; }
++        mode = 2;
++    } else {
++        err = "draft vocab requires target S8_K lm_head with cols % 256 == 0";
++        return false;
++    }
++    cudaStreamSynchronize(I.s);
++    I.clear_graphs();
++    I.use_screen = false;
++    I.screen_rows = 0;
++    I.draft_mode = 0;
++    if (I.head_q4_buf) { cudaFree(I.head_q4_buf); I.head_q4_buf = nullptr; }
++    if (I.head_q4_sc) { cudaFree(I.head_q4_sc); I.head_q4_sc = nullptr; }
++    I.head_q4 = MtpMat{};
++    gpu::bw_mtp_free_shortlist_q4(I.shortlist_q4);
++    I.shortlist_q4_rows = 0;
++    if (I.d_screen_ids) { cudaFree(I.d_screen_ids); I.d_screen_ids = nullptr; }
++    if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
++    if (I.screen_buf) { cudaFree(I.screen_buf); I.screen_buf = nullptr; }
++    I.screen = DevMat{};
++    if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_ids), static_cast<size_t>(n_ids) * sizeof(int)), "draft vocab ids", err) ||
++        !cu_ok(cudaMemcpy(I.d_screen_ids, ids.data(), static_cast<size_t>(n_ids) * sizeof(int), cudaMemcpyHostToDevice), "draft vocab ids H2D", err) ||
++        !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_idx), 8), "draft vocab idx", err)) {
++        if (I.d_screen_ids) { cudaFree(I.d_screen_ids); I.d_screen_ids = nullptr; }
++        if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
++        return false;
++    }
++    I.screen_rows = n_ids;
++    I.use_screen = true;
++    I.draft_mode = mode;
++    return true;
++}
++
+ bool Q4Mtp::spec_init(int K, std::string& err) {
+     Impl& I = *p_;
+     if (!I.arena) { err = "Q4Mtp::spec_init before init"; return false; }
+diff --git a/engine/src/q4lite/q4_mtp.hpp b/engine/src/q4lite/q4_mtp.hpp
+index 16156abff..77909a881 100644
+--- a/engine/src/q4lite/q4_mtp.hpp
++++ b/engine/src/q4lite/q4_mtp.hpp
+@@ -73,7 +73,8 @@ public:
+     void set_graphs(bool on);
+     bool load_screen(const Q4File& target, std::string& err);   // draft over the 65536 token ids of the target file's Section 2 screen head (S4_K)
+     bool set_tail(int T, std::string& err);   // --mtp-tail T (0..8, 0 = off): windows wider than T refresh only the last T kept rows in the drafter (one pass of T rows)
+-    void set_head_rows(int n);          // draft over the first n token ids only (0 = all): cheaper lm_head, the target still verifies every token
++    bool load_draft_vocab(const std::string& path, std::string& err);   // draft over a sparse headerless little-endian uint32_t[] token-id subset
++    void set_head_rows(int n, bool explicit_flag = false);   // draft over the first n token ids only (0 = all): cheaper lm_head, the target still verifies every token
+     void set_need_conf(bool on);        // when false (default unless --mtp-conf > 0), skip top1_prob softmax so lossless bit-plane lm_head can run!
+ 
+     uint64_t bytes() const;             // device bytes held (weights, experts, scratch, KV)
+diff --git a/terminal/serve/qwen4_kind.py b/terminal/serve/qwen4_kind.py
+index dcace2830..88bd6d309 100644
+--- a/terminal/serve/qwen4_kind.py
++++ b/terminal/serve/qwen4_kind.py
+@@ -339,12 +339,25 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce:
+             if gguf or main_conv:                                       # the plain start has --spec 2 (a native pack needs >= 2); with the drafter replace it cleanly without duplicating --spec
+                 args = _without(args, ("--spec", "--spec-min-p"))
+             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3 for GGUF, 2 for main-route tiers)
++            min_p = cfg.get(qwen4_family.MTP_MIN_P_CONFIG_KEY)                      # the config's --spec-min-p (gguf_spec_args falls back to 0.5 unless it is a number in [0, 1])
++            mtp_q4 = cfg.get(qwen4_family.MTP_Q4_CONFIG_KEY)                        # the config's --mtp-q4 word (head | proj | all), if any
+             args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None, metal=metal,
+-                                                 mac_gguf=bool(gguf) and be == "metal", sycl=bool(gguf) and be == "sycl", main=main_conv)
++                                                 mac_gguf=bool(gguf) and be == "metal", sycl=bool(gguf) and be == "sycl", main=main_conv,
++                                                 min_p=min_p if isinstance(min_p, (int, float)) and not isinstance(min_p, bool) else None, mtp_q4=mtp_q4 if isinstance(mtp_q4, str) else None)
+             for flag in ("--mtp-q4", "--mtp-hnorm"):                                    # a person's own value of either (user_args, an earlier config) stays: no second copy of the Intel pair
+                 if args.count(flag) > 1:
+                     i = len(args) - 1 - args[::-1].index(flag)
+                     del args[i:i + 2]
++            if "--mtp-draft-vocab" not in args:
++                from strata_control import drafting                                 # the drafter's token subset, named by the config (qwen4_draft_vocab) or resolved as a DFlash2 start resolves it
++                choice = cfg.get(qwen4_family.MTP_DRAFT_VOCAB_CONFIG_KEY)          # the config's subset name (en | latin | cjk | ...), if any
++                vocab = drafting.shipped_vocab(choice) if isinstance(choice, str) and choice in drafting.VOCAB_FILES else None
++                if vocab is not None and vocab.is_file():                           # the shipped subset the config names
++                    args += ["--mtp-draft-vocab", str(vocab)]
++                elif "--mtp-q4" in args and args[args.index("--mtp-q4") + 1] in ("head", "all"):
++                    vocab = drafting.vocab_path(args)                               # the subset the Q4_0 head reads: the same resolution a DFlash2 start uses
++                    if vocab is not None:
++                        args += ["--mtp-draft-vocab", str(vocab)]
+     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
+     backend = cfg.get("backend") or "cuda"
+     if not qwen4_family.loop_ready(build, backend, env=main_env_override):                      # Loop is coming for this build on this backend: an old config's key and flags are ignored
+diff --git a/terminal/serve/test_qwen4_kind.py b/terminal/serve/test_qwen4_kind.py
+index c70aecf4e..1752c7bbc 100644
+--- a/terminal/serve/test_qwen4_kind.py
++++ b/terminal/serve/test_qwen4_kind.py
+@@ -100,6 +100,44 @@ class Sidecars(unittest.TestCase):
+             args = server.engine_args(cfg, EXE, announce=False)
+         self.assertEqual(args[args.index("--spec") + 1], "2")                   # a native pack needs --spec >= 2 even without the drafter
+ 
++    def test_the_drafters_q4_and_min_p_come_from_the_config(self):
++        cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "auto", F.MTP_MIN_P_CONFIG_KEY: 0.3,
++                          F.MTP_Q4_CONFIG_KEY: "head", "model_name": "qwen4-35b-a3b-ud-q4_k_xl"})
++        cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]
++        with with_info({"arch": "x", "images": "1", "mtp": "1"}):
++            args = server.engine_args(cfg, EXE, announce=False)
++        self.assertEqual(args[args.index("--spec-min-p") + 1], "0.3")
++        self.assertEqual(args[args.index("--mtp-q4") + 1], "head")
++        self.assertEqual(args.count("--mtp-q4"), 1)
++        self.assertEqual(args.count("--mtp-draft-vocab"), 1)          # the subset the Q4_0 head reads (drafting.vocab_path)
++        for bad in (1.5, "0.3", True):                                # not a number in [0, 1]: the 0.5 default stands
++            cfg[F.MTP_MIN_P_CONFIG_KEY] = bad
++            with with_info({"arch": "x", "images": "1", "mtp": "1"}):
++                args = server.engine_args(cfg, EXE, announce=False)
++            self.assertEqual(args[args.index("--spec-min-p") + 1], "0.5", bad)
++        cfg[F.MTP_MIN_P_CONFIG_KEY] = 0.5
++        cfg[F.MTP_Q4_CONFIG_KEY] = "bogus"                            # not head | proj | all: no --mtp-q4
++        with with_info({"arch": "x", "images": "1", "mtp": "1"}):
++            args = server.engine_args(cfg, EXE, announce=False)
++        self.assertNotIn("--mtp-q4", args)
++        cfg[F.MTP_Q4_CONFIG_KEY] = "head"                             # a person's own --mtp-q4 beside the config's word: one copy reaches the engine, never two
++        cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--mtp-q4", "proj", "--max-context", "32768"]
++        with with_info({"arch": "x", "images": "1", "mtp": "1"}):
++            args = server.engine_args(cfg, EXE, announce=False)
++        self.assertEqual(args.count("--mtp-q4"), 1)
++        cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]
++        cfg[F.MTP_DRAFT_VOCAB_CONFIG_KEY] = "en"                      # the config's subset name: the shipped en file reaches the engine
++        with with_info({"arch": "x", "images": "1", "mtp": "1"}):
++            args = server.engine_args(cfg, EXE, announce=False)
++        self.assertEqual(args.count("--mtp-draft-vocab"), 1)
++        self.assertTrue(args[args.index("--mtp-draft-vocab") + 1].endswith("draft_vocab_en.bin"))
++        cfg[F.MTP_DRAFT_VOCAB_CONFIG_KEY] = "bogus"                   # not a shipped subset name: no subset from the config, and no --mtp-q4 to resolve one for
++        cfg[F.MTP_Q4_CONFIG_KEY] = "bogus"
++        cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]
++        with with_info({"arch": "x", "images": "1", "mtp": "1"}):
++            args = server.engine_args(cfg, EXE, announce=False)
++        self.assertNotIn("--mtp-draft-vocab", args)
++
+     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
+     def test_an_engine_that_says_mtp_0_starts_without_it_with_one_line(self):
+         with with_info({"arch": "x", "images": "1", "mtp": "0"}), mock.patch("builtins.print") as pr:
+diff --git a/terminal/strata_control/qwen4_family.py b/terminal/strata_control/qwen4_family.py
+index da3f155c6..85e87d762 100644
+--- a/terminal/strata_control/qwen4_family.py
++++ b/terminal/strata_control/qwen4_family.py
+@@ -1295,6 +1295,9 @@ GGUF_MTP_FILE_TOOL = "tools/qwen4_mtp_rt.py"
+ GGUF_MTP_WORKDIR = "mtp-bf16"                                # the fetched tensors and the packed GGUF: temporary, removed once the runtime is built
+ GGUF_MTP_PACKED = "mtp-q8_0.gguf"
+ MTP_SPEC_CONFIG_KEY = "qwen4_mtp_spec"                       # the run config's K of `--spec K` (an int; setup and the launcher write it from the card, serve uses it, default 3)
++MTP_MIN_P_CONFIG_KEY = "qwen4_mtp_min_p"                     # the run config's `--spec-min-p` with the drafter (a number in [0, 1]; setup writes none, default 0.5)
++MTP_Q4_CONFIG_KEY = "qwen4_mtp_q4"                           # the run config's `--mtp-q4` word for the GGUF build's drafter (head | proj | all; setup writes none, SYCL keeps its measured pair)
++MTP_DRAFT_VOCAB_CONFIG_KEY = "qwen4_draft_vocab"             # the run config's draft-vocabulary subset name for the drafter (en | latin | cjk | fr | cyrillic | arabic: drafting.VOCAB_FILES; setup writes none)
+ GGUF_SPLIT_TOOL = "tools/qwen4_split_gguf.py"
+ GGUF_MTP_TOOL = "tools/mtp_qwen4_rt.py"
+ GGUF_PACK_NAME = "pack-UD-Q4_K_XL"                           # the iq_pack output folder of the default build (data/packs/<tag>), the engine's --pack; gguf_pack_name(build) for the others
+@@ -1315,9 +1318,11 @@ GGUF_SPEC_MIN_P = "0.5"                                      # `--spec-min-p` wi
+ GGUF_SPEC_DEFAULT_K = 3
+ 
+ 
+-def gguf_spec_args(k=None) -> list[str]:
+-    """The speculative flags of the GGUF build with the drafter: `--spec K --spec-min-p 0.5`."""
+-    return ["--spec", str(int(k) if k else GGUF_SPEC_DEFAULT_K), "--spec-min-p", GGUF_SPEC_MIN_P]
++def gguf_spec_args(k=None, min_p=None) -> list[str]:
++    """The speculative flags of the GGUF build with the drafter: `--spec K --spec-min-p P` (P the config's qwen4_mtp_min_p when it is a number in [0, 1], else the 0.5 default)."""
++    p = float(min_p) if isinstance(min_p, (int, float)) and not isinstance(min_p, bool) else None
++    word = f"{p:g}" if p is not None and 0.0 <= p <= 1.0 else GGUF_SPEC_MIN_P
++    return ["--spec", str(int(k) if k else GGUF_SPEC_DEFAULT_K), "--spec-min-p", word]
+ GGUF_ABOUT = "Unsloth's UD-Q4_K_XL GGUF of the model, community-supported (the same engine reads it); setup prepares it for the engine, which takes a few minutes"
+ 
+ 
+@@ -2219,10 +2224,11 @@ METAL_MTP_SOURCE_FILE = "mtp-source.txt"                  # beside the converted
+ SYCL_GGUF_MTP_ARGS = ("--mtp-q4", "proj", "--mtp-hnorm", "stream")
+ 
+ 
+-def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None, metal: bool = False, mac_gguf: bool = False, sycl: bool = False, main: bool = False) -> list[str]:
++def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None, metal: bool = False, mac_gguf: bool = False, sycl: bool = False, main: bool = False, min_p=None, mtp_q4=None) -> list[str]:
+     """The sidecar's flags for a start: nothing for off or no file; `--mtp FILE` for auto and on (the engine's own rule decides in auto, as for the other speculative sidecars).  PROVISIONAL (see ENGINE_FILE_FLAGS).
+     On a Mac (`metal`, a .strata tier): `--mtp <rt>` only, the depth stays the `--spec 2` already in the arguments (Q4-METAL's measurements).
+-    On the main `strata` engine (`main`, a `.strata` tier on CUDA/HIP/SYCL): `--mtp <rt> --spec <K>` (default K=2)."""
++    On the main `strata` engine (`main`, a `.strata` tier on CUDA/HIP/SYCL): `--mtp <rt> --spec <K>` (default K=2).
++    On the GGUF build `mtp_q4` (head | proj | all, the config's qwen4_mtp_q4) adds the drafter's Q4_0 copies; SYCL keeps its measured pair instead."""
+     if not mtp or str(mode or "auto").lower() == "off":
+         return []
+     if mac_gguf:                                           # a UD build on a Mac (Q4-METAL2, M5 Max): `--mtp <rt> --spec 3`, no --spec-min-p
+@@ -2233,7 +2239,12 @@ def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gg
+         return [ENGINE_FILE_FLAGS["mtp"], str(mtp), "--spec", str(int(spec_k) if spec_k else 2)]
+     if not gguf:                                           # a .strata build: the engine's own spelling, only when it takes it (STRATA_BUILD_FLAG_READY["mtp"])
+         return [STRATA_BUILD_FLAGS["mtp"], str(mtp), *STRATA_SPEC_ARGS] if STRATA_BUILD_FLAG_READY["mtp"] else []
+-    return [ENGINE_FILE_FLAGS["mtp"], str(mtp)] + gguf_spec_args(spec_k) + (list(SYCL_GGUF_MTP_ARGS) if sycl else [])
++    out = [ENGINE_FILE_FLAGS["mtp"], str(mtp)] + gguf_spec_args(spec_k, min_p)
++    if sycl:
++        out += list(SYCL_GGUF_MTP_ARGS)
++    elif mtp_q4 in ("proj", "head", "all"):
++        out += ["--mtp-q4", mtp_q4]
++    return out
+ 
+ 
+ # ---- download sources (the shipped list is the private Hugging Face repo until `released` is true) ----

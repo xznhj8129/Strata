@@ -2042,6 +2042,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ATTN_PF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
+     "line": 1122,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Qwen4 shape (q4_lite) on sm_86: the INT8 K/V attention chunk kernel with more K cells a step and more V loads in flight; bitwise the default kernel. It acts where the STRATA_ATTN_DAILY kernel runs: on sm_86 by default, with cards of different generations or STRATA_SM86_PERF=0 only with STRATA_ATTN_DAILY=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ATTN_PRE75",
    "backends": [
     "cuda-hip",
@@ -17442,7 +17470,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4327,
+     "line": 4328,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17580,6 +17608,34 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "opt-in tensor-core Q8 hidden-combine kernel in engine/src/kernels/cuda/fused_gr.cu:3907",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HC_Q8_UP32",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 4790,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Qwen4 shape (q4_lite) on sm_86, Q8_0 hyper-connection read: the up kernel with 32 columns a block. Alone it gives the bits of STRATA_HC_Q8_FAST=0; with STRATA_HC_Q8_FAST=1 / 2 or STRATA_HC_Q8_Q4=1 it runs behind their down kernel and gives their bits. Off with STRATA_HC_Q8_TC=0 / 2 or STRATA_Q4_OPT=0. Per device, other cards keep their read.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24282,6 +24338,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_I8_MMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7416,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "CUDA, sm_86 cards, the Qwen4-35B-A3B build (q4_lite). =1 runs the prompt experts that take our int8 kernels on the int8 tensor cores (tile 6, the same bits), for the K-quant and i-quant format pairs of kI8tPairs (include/strata/kernels/i8_expert_rule.hpp). It acts only on layers that STRATA_EXPERT_I8's kernels take: in a build with llama.cpp's MMQ that needs STRATA_EXPERT_I8=1, and the fused prompt kernels go first. Off with STRATA_Q4_OPT=0 or a STRATA_I8_TM other than 6. Unset or =0: the dp4a tiles.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_I8_MT",
    "backends": [
     "sycl"
@@ -24526,7 +24615,7 @@
    "last_date": "2026-11-17",
    "status": "research",
    "owner": "kernels",
-   "note": "Research: the tile of STRATA_EXPERT_I8's kernels, 2, 3 or 4 rows of 16 entries per thread (32, 48 or 64 entries a block), 8 = the 128-entry tile. Unset: chosen by the entries per expert.",
+   "note": "Research: the tile of STRATA_EXPERT_I8's kernels, 2, 3 or 4 rows of 16 entries per thread (32, 48 or 64 entries a block), 8 = the 128-entry tile. With STRATA_I8_MMA=1: 6 = tile 6 at any number of entries, another tile keeps tile 6 out. Unset: chosen by the entries per expert.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36335,6 +36424,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_IQ_SUB64",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 4138,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "On by default on compute capability 8.6 only (RTX 3060 Ti, measured): the IQ expert rows of n_embd 2048 / FF 512 (GSQ-RCO Qwen4 GGUFs) as 16-lane gate/up and 8-lane down rows, bitwise the same output. Set to 0 to return to the full-warp rows; =1 turns it on for any other CUDA card (not measured there). engine/src/kernels/cuda/iq_kernels.cu iq_sub64_on.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_KEEP_IO_PRIORITY",
    "backends": [
     "cuda-hip"
@@ -45885,6 +46007,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MMVQ_IL_86Q",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 4370,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MMVQ_IL_TABLE.md:40",
+    "docs/MMVQ_IL_TABLE.md:51"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Qwen4 shape (q4_lite) on sm_86: interleaved GEMV cells for the UD-IQ4_XS Q5_K projections and the Q6_K head at 2-8 tokens, while STRATA_MMVQ_IL_PF is unset; bitwise. A matching STRATA_MMVQ_IL_ROWS cell wins, STRATA_MMVQ_IL_WIDE=0 turns the 5-8 token cells off, STRATA_Q4_OPT=0 all of them.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MMVQ_IL_89",
    "backends": [
     "cuda-hip"
@@ -46762,7 +46915,7 @@
    "last_date": "2026-12-07",
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "9th-route Q8_0 shared expert folded into the q4_lite MoE fused gate/up and down PDL launches (0-ULP to shared_expert_multi; only for a 2048 -> 512 shared expert). =1 forces, =0 off. Unset: off unless a desktop sm_120 card takes the #8211 parts (engine/include/strata/core/nv8211.hpp). REVIEW-NV 2026-12-07.",
+   "note": "9th-route Q8_0 shared expert folded into the q4_lite MoE fused gate/up and down PDL launches (0-ULP to shared_expert_multi; only for a 2048 -> 512 shared expert). =1 forces, =0 off. Unset: off unless a desktop sm_120 card takes the #8211 parts (engine/include/strata/core/nv8211.hpp). REVIEW-NV 2026-12-07. =1 on sm_86 (opt-in): also UD-IQ4_XS (IQ4_XS gate/up, Q4_K down); the other format pairs need STRATA_GU_NT512=1 there. Needs STRATA_LFUSE=1 and STRATA_EXP_MODE=8 (sm_86 defaults, not with STRATA_SM86_PERF=0).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -62559,7 +62712,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_hc.cu",
-     "line": 856,
+     "line": 858,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62580,7 +62733,7 @@
    "last_date": "2026-12-05",
    "status": "rollback",
    "owner": "q4lite",
-   "note": "strata-q4-lite decode, one token: the hyper-connection read in two launches (norm + rotation + down + inject, then up + mix) with explicit non-contracted products so the result is bit-identical to the three-kernel path. Default on from sm_75 (and on every HIP card); below sm_75 (V100, P40) the default is off, because the one-kernel form is 4.7 percent slower there (V100 Compact plain decode 88.9 against 93.1 tok/s, same ids). STRATA_Q4_D_HC=1 forces it on everywhere, 0 turns it off everywhere.",
+   "note": "CUDA-only (compiled out on HIP): defaults off below sm_75 (V100 4.7 percent slower, P40 11.6 percent slower vs. k_hc_up_mix) and below 64 SMs (RTX 5060 Ti 36 SMs ~5 percent slower than the three-launch path with k_hc_up_mix_m<8>); defaults on at sm_75+ with >= 64 SMs (A100 108 SMs +4.4 to +4.5 percent faster than D_HC=0, paired with k_hc_up_mix_r_m<4>). Explicit 1 forces it on on CUDA, 0 turns it off on CUDA.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -63282,26 +63435,32 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_hc.cu",
-     "line": 867,
+     "line": 870,
      "backend": "cuda-hip",
      "fn": "q4_arch_int"
     },
     {
      "file": "engine/src/q4lite/q4_hc.cu",
-     "line": 897,
+     "line": 901,
      "backend": "hip",
      "fn": "q4_arch_flag"
     },
     {
      "file": "engine/src/q4lite/q4_hc.cu",
-     "line": 903,
+     "line": 907,
+     "backend": "cuda-hip",
+     "fn": "q4_arch_int"
+    },
+    {
+     "file": "engine/src/q4lite/q4_hc.cu",
+     "line": 947,
      "backend": "cuda-hip",
      "fn": "q4_arch_int"
     }
    ],
    "parse": "int",
    "default_state": "off",
-   "code_default": "2 (STRATA_Q4_ARCH=1: the arch value)",
+   "code_default": "4 (STRATA_Q4_ARCH=1: the arch value)",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -63315,7 +63474,7 @@
    "last_date": "2026-12-08",
    "status": "opt-in",
    "owner": "q4lite",
-   "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy) (value 2 = 0.2.29, 4 = arch; the old notes call it STRATA_Q4_HC_4COL)",
+   "note": "strata-q4-lite hyper-connection up/mix positions per block (DPB): on CUDA N=1, defaults to 4 on the two-launch nd path (k_hc_up_mix_r_m<4>) and unpacked S8F path (k_hc_up_mix_mf<4>), and 8 on the three-launch path (k_hc_up_mix_m<8>). Explicit STRATA_Q4_HC_DPB=2 (or <4) rolls all CUDA paths back to the 2-col kernels (k_hc_up_mix_r / k_hc_up_mix / k_hc_up_mix_f); 4 forces 4-col across all CUDA paths; 8 selects 8-col on the three-launch path (clamped to 4 on nd/S8F). On HIP, off by default; non-zero or STRATA_Q4_ARCH=1 enables N=2..16 verify weight reuse via k_hc_up_mix_n<N> (old notes call it STRATA_Q4_HC_4COL).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -66191,7 +66350,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/native_mmvq.cu",
-     "line": 1694,
+     "line": 1715,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -66214,7 +66373,7 @@
    "last_date": "2026-11-22",
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "Volta (sm_70) only: the dense Q8_0 GEMV of 2-4 columns with its block loop unrolled (n_in a multiple of 1024), bitwise the default kernel; not taken with STRATA_TSUM=1.",
+   "note": "Volta (sm_70), and sm_86 in q4_lite builds: the dense Q8_0 GEMV of 2-4 columns with its block loop unrolled (n_in a multiple of 1024), bitwise the default kernel; not taken with STRATA_TSUM=1.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -79619,6 +79778,34 @@
    "status": "default",
    "owner": "spec",
    "note": "Default 1 on desktop sm_120 (opt-in elsewhere; 0 disables): zero-retrain T<=8 UBTree DFlash2 selector + 0-ULP DFS GDN tree verify with piecewise Dinkelbach prefix.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_UC_SWZ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 3587,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Qwen4 shape (q4_lite) on sm_86, prompt reads: the gated mix takes its column tiles in groups of 8; the same bits. It acts where STRATA_HC_UPMIX=1 runs (an sm_86 default, not with STRATA_SM86_PERF=0), on chunks of 33 tokens and more. Off with STRATA_Q4_OPT=0.",
    "retire_after": "",
    "retired_in": ""
   },

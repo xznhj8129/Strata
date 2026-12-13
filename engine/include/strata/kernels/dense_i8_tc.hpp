@@ -25,7 +25,8 @@ bool dense_i8_tc_type_ok(int ggml_type) noexcept;
 /// True when STRATA_DENSE_I8_TC is enabled for decode verify (default ON on sm_80+ for T >= 4; =0 disables).
 bool dense_i8_tc_decode_enabled();
 
-/// True when STRATA_PREFILL_DENSE_I8_TC is enabled for prompt prefill (default ON on sm_80+; =0 disables).
+/// True when STRATA_PREFILL_DENSE_I8_TC=1 asks the prompt prefill for the INT8 Tensor Core dense GEMM (opt-in: off
+/// unless =1, and sm_80+ only).  It quantizes the activations to q8_1, so its output rounds differently from the FP16 path.
 bool dense_i8_tc_prefill_enabled();
 
 /// Decode / verify multi-token INT8 TC GEMM: Y[T, n_out] = X_q8_1[T, n_in/32] * W[n_out, n_in]^T.

@@ -1987,7 +1987,7 @@ bool dense_i8_tc_prefill_enabled() {
         if (v == nullptr || v[0] == '\0') return -1;
         return std::atoi(v) != 0 ? 1 : 0;
     }();
-    if (env == 0) return false;
+    if (env <= 0) return false;
     return dense_i8_tc_supported();
 }
 

@@ -94,6 +94,19 @@ static_assert(sizeof(Q81Block) == 36);
 #define STRATA_VHEAD_SM80 0
 #endif
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
+__device__ __forceinline__ void strata_atomic_add_double(double* addr, double val) {
+    unsigned long long* alias = reinterpret_cast<unsigned long long*>(addr);
+    unsigned long long old = *alias, assumed;
+    do {
+        assumed = old;
+        old = atomicCAS(alias, assumed, __double_as_longlong(__longlong_as_double(assumed) + val));
+    } while (assumed != old);
+}
+#else
+#define strata_atomic_add_double(addr, val) atomicAdd((addr), (val))
+#endif
+
 __device__ __forceinline__ int32_t float_to_ordered(float f) {
     const int32_t i = __float_as_int(f);
     return i >= 0 ? i : (i ^ 0x7fffffff);
@@ -489,7 +502,7 @@ __global__ void vhead_prep_kernel(const Q81Block* __restrict__ xq, int n_in, int
         }
         x_sum[(size_t) t * nb32 + b] = (float) s * dx;
         const int grp = b / bpg;
-        atomicAdd(&s_grp[grp], (double) dx * (double) dx * (double) q_sq);
+        strata_atomic_add_double(&s_grp[grp], (double) dx * (double) dx * (double) q_sq);
     }
     __syncthreads();
     if (tid == 0) {

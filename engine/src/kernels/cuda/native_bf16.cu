@@ -2207,7 +2207,29 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         return;
     }
     const cudaStream_t st = (cudaStream_t) stream;
-    static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
+    // Maxwell (sm_52): the bitwise rows kernels (4 output rows a block, sharing the activation loads) are the default
+    // there; measured 2048x512 T=3..6 39.7/53.7/61.2/72.9 -> 27.2/28.2/40.1/40.5 us with identical output bits.
+    // STRATA_MMVF_ROWS=1 / =0 forces it on / off; extend to Pascal sm_60 / sm_61 by adding major == 6 here.
+    static const int rows_env = [] {
+        const char* v = std::getenv("STRATA_MMVF_ROWS");
+        return v ? (v[0] == '1' ? 1 : 0) : -1;
+    }();
+    bool rows = rows_env >= 0 ? rows_env != 0 : false;
+    if (rows_env < 0) {
+        static int ok[64] = {};
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+            if (ok[dev] == 0) {
+                int ma = 0, mi = 0;
+                const bool good = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                                  cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                                  ma == 5 && mi == 2;
+                if (!good) (void) cudaGetLastError();
+                ok[dev] = good ? 1 : -1;
+            }
+            rows = ok[dev] > 0;
+        } else (void) cudaGetLastError();
+    }
     if (rows && n_out >= 64 && n_tok <= 8) {   // (the opt-in rows kernels hold 8 columns: a wider window takes the switch below)
         const int ni = (int) n_in, no = (int) n_out;
         switch (mmvf_block_size(n_in)) {

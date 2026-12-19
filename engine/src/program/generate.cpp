@@ -57,6 +57,7 @@
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_nibble.hpp"
+namespace strata::kernels { void native_expert_fp32_build(const unsigned long long* ptr, int n); }   // STRATA_EXP_D, iq_kernels.cu
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/lookup_default.hpp"
 #include "strata/core/serve_stop_bound.hpp"
@@ -11967,6 +11968,18 @@ int main(int argc, char** argv) {
                                  "codes (%.2f s; every item round-tripped, every slot's GGUF blocks rebuilt and compared, "
                                  "slot hashes recorded); layer %d expert %d read back\n", (long long) nib_x.n, ls.size(),
                          nib_x.seconds, (int) profile[c].first, (int) profile[c].second);
+        }
+        {   // STRATA_EXP_D=1: FP32 copies of the most used IQ3_S experts
+            const auto& el = strata::kernels::cpu::expert_layout();
+            std::vector<unsigned long long> p;
+            for (int64_t i = 0; i < want; ++i) {
+                const int32_t l = profile[(size_t) i].first, e = profile[(size_t) i].second;
+                const int32_t slot = xcache.slot_of(l, e);
+                if (slot == strata::core::kNotResident || e >= 256 || el.fmt[(size_t) l].gu_type != 21 || el.fmt[(size_t) l].d_type != 21) continue;
+                if (p.size() < ((size_t) l + 1) * 256) p.resize(((size_t) l + 1) * 256, 0);
+                p[(size_t) l * 256 + (size_t) e] = (unsigned long long) xcache.device_slot(slot);
+            }
+            if (!p.empty()) strata::kernels::native_expert_fp32_build(p.data(), (int) p.size());
         }
         mem_mark("the profile fill");
         std::fprintf(stderr, "strata generate: pre-filled %lld of %lld slots from the profile in %.1f s (%.0f MB/s); "

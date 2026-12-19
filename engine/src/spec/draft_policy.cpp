@@ -26,7 +26,7 @@ constexpr double kShape[DraftPolicy::kMaxT + 1] = {
     11.50, 11.60};
 constexpr double kCostAlpha = 0.1;    // EMA weight of a new round time
 constexpr double kTokAlpha = 0.05;    // EMA weight of a new MTP window outcome
-constexpr double kCalDecay = 0.995;   // the MTP probability -> acceptance table fades slowly
+constexpr double kCalDecay = 0.95;   // the MTP probability -> acceptance table fades slowly
 constexpr double kDecay = 0.97;       // lookup counts: older windows fade
 // Before a bucket has data: the longer the match, the likelier its continuation (llama.cpp's lookup decoding gates
 // on the same thing); worth 4 observations, so a few real windows override it
@@ -616,12 +616,13 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pa
         p.lookup = true;
         p.t = best_t;
         // a wider size that is unmeasured or whose cost has gone stale is measured, so a guessed prior or one slow stretch cannot price it out for good
-        if (best_t < t_full && q >= 0.85 && need_probe) p.t = t_full;
+        // (only the sizes next to the profitable one: a probe far past it spends a long window on a guess the rule just rejected)
+        if (best_t < t_full && q >= 0.85 && need_probe && t_full <= best_t + 2) p.t = t_full;
         return p;
     }
     // a guessed cost can keep the policy from ever measuring a size: the first few times a confident lookup would
     // need a size not measured yet, it is tried (verification keeps the output; only the one round's speed is at stake)
-    if (t_full > p.t && need_probe && q >= 0.85) {
+    if (t_full > p.t && need_probe && q >= 0.85 && t_full <= p.t + 2) {
         p.lookup = true;
         p.t = t_full;
     }
@@ -1007,15 +1008,17 @@ bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
             st.best_v = v;
             st.best_rows = rows;
         }
-        // a width not measured yet is tried a few times when the chain is likely to hold that far
-        if (!fixed_ && cost_n_[bk_][rows] < kProbes && st.q >= 0.15) st.best_rows = rows;
+        // a width not measured yet is tried a few times when the chain is likely to hold that far, but only while
+        // its expected tokens per ms is within reach of the best width (a forced long window that loses badly is not worth its sample)
+        if (!fixed_ && cost_n_[bk_][rows] < kProbes && st.q >= 0.15 && v >= st.best_v * 0.85) st.best_rows = rows;
     }
     st.kept = st.best_rows - 1;
     if (rows + 1 > cap) return false;                       // no row left for another draft
     // one or two more drafts, each as likely to hold as this one did, could they beat the best width so far?
     const double v1 = (st.e + st.q * a) / cost_ms(rows + 1);
     const double v2 = rows + 2 <= cap ? (st.e + st.q * a + st.q * a * a) / cost_ms(rows + 2) : 0.0;
-    return std::max(v1, v2) > st.best_v * (1.0 + margin_ / 3.0) || (!fixed_ && cost_n_[bk_][rows + 1] < kProbes && st.q * a >= 0.15);
+    return std::max(v1, v2) > st.best_v * (1.0 + margin_ / 3.0) ||
+           (!fixed_ && cost_n_[bk_][rows + 1] < kProbes && st.q * a >= 0.15 && std::max(v1, v2) >= st.best_v * 0.85);
 }
 
 double DraftPolicy::chain_rate(int match) const {

@@ -8,6 +8,9 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+namespace strata::kernels {   // STRATA_FP32_IL=1: in native_mmvq.cu
+void native_fp32_il_prepare(const void* const* weights, const int* types, const int* n_in, const int* n_out, int count, void* stream);
+}
 #include "strata/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -795,6 +798,19 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (item.packed) weights_.push_back(item.packed.release());
             }
             if (item.data) weights_.push_back(item.data.release());
+        }
+        {   // STRATA_FP32_IL=1 or 2: the Q5_K (and Q6_K) dense layouts, once here and not on first use (the verify windows are captured)
+            std::vector<const void*> il_w;
+            std::vector<int> il_type, il_in, il_out;
+            for (const Pending& item : pending)
+                if ((item.type == 13 || item.type == 14) && item.ref->native_data != nullptr) {
+                    il_type.push_back((int) item.type);
+                    il_w.push_back(item.ref->native_data);
+                    il_in.push_back((int) item.ref->ne0);
+                    il_out.push_back((int) item.ref->ne1);
+                }
+            if (!il_w.empty())
+                strata::kernels::native_fp32_il_prepare(il_w.data(), il_type.data(), il_in.data(), il_out.data(), (int) il_w.size(), nullptr);
         }
         if (packed_count)
             std::fprintf(stderr, "native dense: STRATA_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",

@@ -5803,7 +5803,13 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
     // old pipelined kernel bit-for-bit is 0, 1 -> the sync-free bit-exact control.
     const char* warp_v = std::getenv("STRATA_GDN_REC_WARP");
     const int warp_env = warp_v && *warp_v ? std::atoi(warp_v) : 0;
-    const bool warp_rec = !serial && !chunked && T > 0 && volta && warp_env != 0;
+    int warp_dev = 0, warp_mj = 0, warp_mn = 0;
+    const bool warp_low_cc = cudaGetDevice(&warp_dev) == cudaSuccess &&
+                             cudaDeviceGetAttribute(&warp_mj, cudaDevAttrComputeCapabilityMajor, warp_dev) == cudaSuccess &&
+                             cudaDeviceGetAttribute(&warp_mn, cudaDevAttrComputeCapabilityMinor, warp_dev) == cudaSuccess &&
+                             (strata::cc_of(warp_mj, warp_mn) == 52 || strata::cc_of(warp_mj, warp_mn) == 60 ||
+                              strata::cc_of(warp_mj, warp_mn) == 61);
+    const bool warp_rec = !serial && !chunked && T > 0 && (volta || warp_low_cc) && warp_env != 0;
     if (chunked && T >= 64) {
         // the chunked prefix + the recurrence over the tail (< 64 tokens), then the out norm over all of T
         const int64_t T64 = T - T % 64;

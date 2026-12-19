@@ -1107,6 +1107,14 @@ inline bool pf_dm16() {
         return -1;
     }();
     if (env >= 0) return env;
+    {   // Maxwell 2 (M6000, sm_52): the fused inject is on by default (-107 ms of a 3.9K prompt);
+        // sm_70 and newer keep their default unchanged
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major < 7)
+            return 1;
+        (void) cudaGetLastError();
+    }
 #endif  // STRATA_RTX30_CUDA
 #if defined(__HIPCC__) || defined(STRATA_USE_HIP)
 #ifdef STRATA_RTX30_CUDA

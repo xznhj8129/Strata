@@ -3667,6 +3667,31 @@ template<typename dst_t> __device__ __forceinline__ dst_t cvt(float v);
 template<> __device__ __forceinline__ float cvt<float>(float v) { return v; }
 template<> __device__ __forceinline__ __half cvt<__half>(float v) { return __float2half(v); }
 
+// The eight values one lane writes are contiguous; a single 16-byte store per lane keeps the warp's 512 bytes
+// coalesced (scalar 2-byte stores touched every sector eight times: the prompt dequantization's bottleneck).
+__device__ __forceinline__ void dq_store8(__half* y, const __half v[8]) {
+    const __half2 h0 = __halves2half2(v[0], v[1]);
+    const __half2 h1 = __halves2half2(v[2], v[3]);
+    const __half2 h2 = __halves2half2(v[4], v[5]);
+    const __half2 h3 = __halves2half2(v[6], v[7]);
+    const uint4 pack = make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+                                  *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+    if ((reinterpret_cast<uintptr_t>(y) & 15) == 0)
+        asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(y), "r"(pack.x), "r"(pack.y), "r"(pack.z),
+                     "r"(pack.w)
+                     : "memory");
+    else
+        for (int j = 0; j < 8; ++j) y[j] = v[j];
+}
+__device__ __forceinline__ void dq_store8(float* y, const float v[8]) {
+    float4 a, b;
+    a.x = v[0]; a.y = v[1]; a.z = v[2]; a.w = v[3];
+    b.x = v[4]; b.y = v[5]; b.z = v[6]; b.w = v[7];
+    reinterpret_cast<float4*>(y)[0] = a;
+    reinterpret_cast<float4*>(y)[1] = b;
+}
+
+
 template<typename dst_t>
 __device__ void dq_iq2_xxs(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const block_iq2_xxs* x = (const block_iq2_xxs*) vx;
@@ -3678,7 +3703,9 @@ __device__ void dq_iq2_xxs(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const uint32_t aux32 = q2[2] | (q2[3] << 16);
     const float d = (float) x[ibs].d * (0.5f + (aux32 >> 28)) * 0.25f;
     const uint8_t signs = ksigns_iq2xs[(aux32 >> 7 * il) & 127];
-    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f));
+    dst_t v[8];
+    for (int j = 0; j < 8; ++j) v[j] = cvt<dst_t>(d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f));
+    dq_store8(y, v);
 }
 template<typename dst_t>
 __device__ void dq_iq2_xs(const void* vx, int64_t ibs, dst_t* yy, int tid) {
@@ -3689,7 +3716,9 @@ __device__ void dq_iq2_xs(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const uint8_t* grid = (const uint8_t*) (iq2xs_grid + (q2[il] & 511));
     const float d = (float) x[ibs].d * (0.5f + ((x[ibs].scales[ib] >> 4 * (il / 2)) & 0xf)) * 0.25f;
     const uint8_t signs = ksigns_iq2xs[q2[il] >> 9];
-    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f));
+    dst_t v[8];
+    for (int j = 0; j < 8; ++j) v[j] = cvt<dst_t>(d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f));
+    dq_store8(y, v);
 }
 template<typename dst_t>
 __device__ void dq_iq2_s(const void* vx, int64_t ibs, dst_t* yy, int tid) {
@@ -3699,7 +3728,9 @@ __device__ void dq_iq2_s(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const uint8_t* grid = (const uint8_t*) (iq2s_grid + (x[ibs].qs[4 * ib + il] | ((x[ibs].qh[ib] << (8 - 2 * il)) & 0x300)));
     const float d = (float) x[ibs].d * (0.5f + ((x[ibs].scales[ib] >> 4 * (il / 2)) & 0xf)) * 0.25f;
     const uint8_t signs = x[ibs].qs[QK_K / 8 + 4 * ib + il];
-    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f));
+    dst_t v[8];
+    for (int j = 0; j < 8; ++j) v[j] = cvt<dst_t>(d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f));
+    dq_store8(y, v);
 }
 template<typename dst_t>
 __device__ void dq_iq3_xxs(const void* vx, int64_t ibs, dst_t* yy, int tid) {
@@ -3713,10 +3744,12 @@ __device__ void dq_iq3_xxs(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const uint32_t aux32 = gas[0] | (gas[1] << 16);
     const float d = (float) x[ibs].d * (0.5f + (aux32 >> 28)) * 0.5f;
     const uint8_t signs = ksigns_iq2xs[(aux32 >> 7 * il) & 127];
+    dst_t v[8];
     for (int j = 0; j < 4; ++j) {
-        y[j + 0] = cvt<dst_t>(d * grid1[j] * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f));
-        y[j + 4] = cvt<dst_t>(d * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f));
+        v[j + 0] = cvt<dst_t>(d * grid1[j] * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f));
+        v[j + 4] = cvt<dst_t>(d * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f));
     }
+    dq_store8(y, v);
 }
 template<typename dst_t>
 __device__ void dq_iq3_s(const void* vx, int64_t ibs, dst_t* yy, int tid) {
@@ -3728,10 +3761,12 @@ __device__ void dq_iq3_s(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const uint8_t* grid2 = (const uint8_t*) (iq3s_grid + (qs[2 * il + 1] | ((x[ibs].qh[ib] << (7 - 2 * il)) & 256)));
     const float d = (float) x[ibs].d * (1 + 2 * ((x[ibs].scales[ib / 2] >> 4 * (ib % 2)) & 0xf));
     const uint8_t signs = x[ibs].signs[4 * ib + il];
+    dst_t v[8];
     for (int j = 0; j < 4; ++j) {
-        y[j + 0] = cvt<dst_t>(d * grid1[j] * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f));
-        y[j + 4] = cvt<dst_t>(d * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f));
+        v[j + 0] = cvt<dst_t>(d * grid1[j] * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f));
+        v[j + 4] = cvt<dst_t>(d * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f));
     }
+    dq_store8(y, v);
 }
 template<typename dst_t>
 __device__ void dq_iq1_s(const void* vx, int64_t ibs, dst_t* yy, int tid) {
@@ -3764,7 +3799,9 @@ __device__ void dq_iq1_m(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     grid32[0] = iq1s_grid_gpu[x[ibs].qs[4 * ib + il] | (((x[ibs].qh[2 * ib + il / 2] >> 4 * (il % 2)) & 7) << 8)];
     grid32[1] = (grid32[0] >> 4) & 0x0f0f0f0f;
     grid32[0] &= 0x0f0f0f0f;
-    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * (q[j] + delta));
+    dst_t v[8];
+    for (int j = 0; j < 8; ++j) v[j] = cvt<dst_t>(d * (q[j] + delta));
+    dq_store8(y, v);
 }
 template<typename dst_t>
 __device__ void dq_iq4_nl(const void* vx, int64_t ibs, dst_t* yy, int tid) {
@@ -4092,6 +4129,79 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case 148: dq_tqp<148>(vx, ibs, y, tid); break;
         case 149: dq_tqp<149>(vx, ibs, y, tid); break;
         default: break;
+    }
+}
+
+template <typename dst_t, int TY>
+__device__ __forceinline__ void dq_typed(const void* vx, int64_t ibs, dst_t* y, int tid) {
+    if constexpr (TY == 16) dq_iq2_xxs<dst_t>(vx, ibs, y, tid);
+    else if constexpr (TY == 17) dq_iq2_xs<dst_t>(vx, ibs, y, tid);
+    else if constexpr (TY == 18) dq_iq3_xxs<dst_t>(vx, ibs, y, tid);
+    else if constexpr (TY == 21) dq_iq3_s<dst_t>(vx, ibs, y, tid);
+    else if constexpr (TY == 22) dq_iq2_s<dst_t>(vx, ibs, y, tid);
+    else if constexpr (TY == 29) dq_iq1_m<dst_t>(vx, ibs, y, tid);
+    else dq_dispatch<dst_t>(TY, vx, ibs, y, tid);
+}
+
+// One warp per 256-value superblock, eight warps per block (the 32-thread grid was capped at 32 blocks, half the
+// card's warps), one type per launch (no runtime type switch in the inner code).
+template <int TY>
+__global__ void __launch_bounds__(256) dequant_flat_f16_kernel(const void* __restrict__ vx, __half* __restrict__ y,
+                                                              int64_t n_sb) {
+    const int64_t i = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (i >= n_sb) return;
+    dq_typed<__half, TY>(vx, i, y + i * QK_K, threadIdx.x & 31);
+}
+template <int TY>
+__global__ void __launch_bounds__(256) dequant_gu_f16_kernel(const void* __restrict__ gate,
+                                                             const void* __restrict__ up, int64_t per_row,
+                                                             int64_t n_sb, __half* __restrict__ y) {
+    const int64_t i = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (i >= n_sb) return;
+    const int parity = blockIdx.y;
+    const int64_t r = i / per_row, c = i % per_row;
+    __half* dst = y + ((2 * r + parity) * per_row + c) * QK_K;
+    dq_typed<__half, TY>(parity ? up : gate, i, dst, threadIdx.x & 31);
+}
+bool iq_dequant_fast_allowed() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    static int cache[64] = {};   // 0 unknown, 1 no, 2 yes
+    if (!cache[dev]) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        cache[dev] = major < 7 ? 2 : 1;   // sm_70 and newer keep the old kernels unchanged
+    }
+    return cache[dev] == 2;
+}
+bool iq_dequant_fast_f16(int t, const void* src, int64_t n_sb, __half* dst, cudaStream_t st) {
+    if (!iq_dequant_fast_allowed()) return false;
+    const unsigned grid = (unsigned) ((n_sb + 7) / 8);
+    switch (t) {
+        case 16: dequant_flat_f16_kernel<16><<<grid, 256, 0, st>>>(src, dst, n_sb); return true;
+        case 17: dequant_flat_f16_kernel<17><<<grid, 256, 0, st>>>(src, dst, n_sb); return true;
+        case 18: dequant_flat_f16_kernel<18><<<grid, 256, 0, st>>>(src, dst, n_sb); return true;
+        case 21: dequant_flat_f16_kernel<21><<<grid, 256, 0, st>>>(src, dst, n_sb); return true;
+        case 22: dequant_flat_f16_kernel<22><<<grid, 256, 0, st>>>(src, dst, n_sb); return true;
+        case 29: dequant_flat_f16_kernel<29><<<grid, 256, 0, st>>>(src, dst, n_sb); return true;
+        default: return false;
+    }
+}
+bool iq_dequant_fast_gu_f16(int t, const void* gate, const void* up, int64_t per_row, int64_t n_sb, __half* dst,
+                            cudaStream_t st) {
+    if (!iq_dequant_fast_allowed()) return false;
+    const dim3 grid((unsigned) ((n_sb + 7) / 8), 2);
+    switch (t) {
+        case 16: dequant_gu_f16_kernel<16><<<grid, 256, 0, st>>>(gate, up, per_row, n_sb, dst); return true;
+        case 17: dequant_gu_f16_kernel<17><<<grid, 256, 0, st>>>(gate, up, per_row, n_sb, dst); return true;
+        case 18: dequant_gu_f16_kernel<18><<<grid, 256, 0, st>>>(gate, up, per_row, n_sb, dst); return true;
+        case 21: dequant_gu_f16_kernel<21><<<grid, 256, 0, st>>>(gate, up, per_row, n_sb, dst); return true;
+        case 22: dequant_gu_f16_kernel<22><<<grid, 256, 0, st>>>(gate, up, per_row, n_sb, dst); return true;
+        case 29: dequant_gu_f16_kernel<29><<<grid, 256, 0, st>>>(gate, up, per_row, n_sb, dst); return true;
+        default: return false;
     }
 }
 
@@ -6308,6 +6418,10 @@ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stre
         return;
     }
 #endif
+    if (scale == nullptr && iq_dequant_fast_f16(t, src, n / 256, (__half*) dst, (cudaStream_t) stream)) {
+        check("iq_dequant_f16");
+        return;
+    }
     dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst, scale);
     check("iq_dequant_f16");
 }
@@ -6350,6 +6464,11 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
         return;
     }
 #endif
+    if (tail == nullptr && iq_dequant_fast_gu_f16(t, gate, up, per_row, n_ff * per_row, (__half*) dst,
+                                                  (cudaStream_t) stream)) {
+        check("iq_dequant_gu_f16");
+        return;
+    }
     dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
                                                                                            (__half*) dst, tail);
     check("iq_dequant_gu_f16");

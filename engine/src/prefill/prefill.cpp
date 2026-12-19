@@ -1107,6 +1107,14 @@ inline bool pf_dm16() {
         return -1;
     }();
     if (env >= 0) return env;
+    {   // Maxwell 2 (M6000, sm_52): the fused inject is on by default (-107 ms of a 3.9K prompt);
+        // sm_70 and newer keep their default unchanged
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major < 7)
+            return 1;
+        (void) cudaGetLastError();
+    }
 #endif  // STRATA_RTX30_CUDA
 #if defined(__HIPCC__) || defined(STRATA_USE_HIP)
 #ifdef STRATA_RTX30_CUDA
@@ -4419,6 +4427,13 @@ bool Prefill::nibble_prompt_check(std::string& why) {
     }
     for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
         if (!core::nibble::layer(l).on) continue;
+        if (core::nibble::layer(l).astra) {
+            if (mmq_plan().any && mmq_plan().layer.at((size_t)l)) {
+                why="STRATA_ASTRA requires FP16 prompt, set STRATA_PREFILL_MMQ=0";
+                return false;
+            }
+            continue;
+        }
         const auto& f = lay.fmt[(size_t) l];
         const char* w = !mmq_plan().any || (size_t) l >= mmq_plan().layer.size() || !mmq_plan().layer[(size_t) l]
                             ? "no prompt MMQ for it (the FP16 path dequantizes GGUF blocks)"
@@ -8725,7 +8740,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         auto compute = [&](size_t j, const uint8_t* blob_dev, int slot, int32_t cslot) -> bool {
                             const int32_t e = order[j];
 #if STRATA_EXPERT_NIBBLE_BUILT
-                            if (nib_l.on && (!use_mmq || direct || wmma_l || cslot < 0 || !lay.native ||
+                            if (nib_l.astra && (use_mmq || cslot<0 || !lay.native || blob_dev!=m.cache->device_slot(cslot)))
+                                core::nibble::fatal(l,"compact prompt","expected resident FP16 path");
+                            if (nib_l.on && !nib_l.astra && (!use_mmq || direct || wmma_l || cslot < 0 || !lay.native ||
                                              mmq_gub != (size_t) core::nibble::kRows * nib_l.raw_gu_row ||
                                              mmq_db != nib_l.down_bytes))
                                 core::nibble::fatal(l, "the prompt path",
@@ -9024,6 +9041,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
                             }
                             const int q = (int) (j % DQ);
+#if STRATA_EXPERT_NIBBLE_BUILT
+                            if (nib_l.astra) {
+                                if (const int rc=core::nibble::astra_dequant(blob_dev,m.dq_gu[q],m.dq_d[q],m.cs))
+                                    core::nibble::fatal(l,"compact prompt",cudaGetErrorString((cudaError_t)rc));
+                            } else
+#endif
                             if (lay.native) {
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                                 const auto& f = lay.fmt[(size_t) l];
@@ -9103,10 +9126,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const uint8_t* blob_dev = m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]);
                                 const int qi = (int) (j % (size_t) ex_n);
                                 cudaStream_t es = m.ex_stream[qi];
+#if STRATA_EXPERT_NIBBLE_BUILT
+                                if (nib_l.astra) {
+                                    if (const int rc=core::nibble::astra_dequant(blob_dev,m.ex_dq_gu[qi],m.ex_dq_d[qi],es))
+                                        core::nibble::fatal(l,"compact multi-stream prompt",cudaGetErrorString((cudaError_t)rc));
+                                } else
+#endif
+                                {
                                 strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off,
                                                                    f.n_ff, f.n_embd, m.ex_dq_gu[qi], es, nullptr);
                                 strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off,
                                                                 f.n_embd * f.n_ff, m.ex_dq_d[qi], es, nullptr);
+                                }
                                 Gemm::f16_with_handle(m.ex_blas[qi], m.Xs + o0 * N, m.ex_dq_gu[qi],
                                                       m.GU + o0 * kFF2, ne, kFF2, N);
                                 swiglu_interleaved(m.GU + o0 * kFF2, m.Hh + o0 * kFF, ne, es);

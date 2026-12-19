@@ -31,6 +31,9 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+namespace strata::kernels {   // STRATA_FP32_IL: in native_mmvq.cu
+void native_fp32_il_prepare(const void* const* weights, const int* types, const int* n_in, const int* n_out, int count, void* stream);
+}
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -1454,6 +1457,11 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 dhead_plain_ = false;
                 strata::kernels::native_q6_k_pack(dhead_, (int) (row_bytes / 210) * 256, (int) n_dvocab_,
                                                   "MTP draft head");
+            }
+            if (dhead_type_ == 14 && dhead_plain_) {   // STRATA_FP32_IL=2
+                const void* w = dhead_;
+                const int ty = 14, ni = (int) (row_bytes / 210) * 256, no = (int) n_dvocab_;
+                strata::kernels::native_fp32_il_prepare(&w, &ty, &ni, &no, 1, nullptr);
             }
             // STRATA_MTP_Q8_SM60=1: the subset on the Pascal GEMV like the main head, but packed in place - nothing but
             // record_rest's native_mmvq reads it (the prompt path never does), and a copy would cost its size again

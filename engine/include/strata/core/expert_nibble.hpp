@@ -274,6 +274,11 @@ inline const Config& config() {
 /// than the ones the 4-bit kernels are bit for bit.  The command-line half (--peer-device, remote expert caches,
 /// --kv-grow, --vram-elastic), the cc 6.0 check, full residency and no loan are generate.cpp's checks; the prompt
 /// path's own (MMQ on every converted layer) is Prefill::nibble_prompt_check.
+inline bool astra_requested() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_ASTRA"); return v && v[0]=='1' && !v[1]; }();
+    return on;
+}
+int astra_dequant(const uint8_t* slot, void* gu, void* down, void* stream);
 inline std::string env_conflicts() {
     auto set = [](const char* n) -> const char* {
         const char* v = std::getenv(n);
@@ -283,7 +288,7 @@ inline std::string env_conflicts() {
     if (v != nullptr && std::atoi(v) != 0)
         return "STRATA_MMQ_DIRECT (the prompt MMQ would read a converted slot in place as GGUF blocks)";
     v = set("STRATA_PREFILL_MMQ");
-    if (v != nullptr && std::atoi(v) == 0) return "STRATA_PREFILL_MMQ=0 (the FP16 prompt path reads GGUF blocks)";
+    if (!astra_requested() && v != nullptr && std::atoi(v) == 0) return "STRATA_PREFILL_MMQ=0 (the FP16 prompt path reads GGUF blocks)";
     v = set("STRATA_PF_FUSED");
     if (v != nullptr && v[0] == '1') return "STRATA_PF_FUSED=1 (the fused prompt kernels read GGUF blocks)";
     v = set("STRATA_FS_SLOTS");
@@ -303,6 +308,7 @@ inline std::string env_conflicts() {
 /// One layer's slots.  `on` false: the GGUF blob, `slot_bytes == raw_bytes`, the production kernels.
 struct LayerVram {
     bool on = false;
+    bool astra = false;
     int gu_type = -1, d_type = -1;
     uint64_t down_off = 0;     ///< in the slot: kDownOff when on, else the raw blob's down_off
     uint64_t down_bytes = 0;   ///< the down rows (raw_bytes - raw_down_off)
@@ -327,6 +333,16 @@ inline LayerVram plan_layer(int64_t l, const strata::kernels::cpu::NativeFmt& f,
     bool listed = false, skipped = false;
     for (const int t : c.fmts) listed = listed || t == f.gu_type;
     for (const int64_t s : c.skip) skipped = skipped || s == l;
+    if (astra_requested()) {
+        if (c.on && c.error.empty() && listed && !skipped && f.gu_type==21 && f.d_type==21 &&
+            f.n_embd==2048 && f.n_ff==512 && f.gu_row==880 && f.up_off==450560 && f.down_off==901120 &&
+            f.bytes==1351680 && !f.tail_off && !f.had_block) {
+            v.astra=v.on=true;
+            v.down_off=1048576;
+            v.hashed=v.slot_bytes=1646592;
+        }
+        return v;
+    }
     // [gate | up | down] exactly, no NVFP4 tail, the down rows a whole number of 16-byte words (the gathers copy them so)
     const bool shape = f.n_embd == kNEmbd && f.n_ff == kNFf && f.gu_row == raw_gu_row(f.gu_type) &&
                        f.up_off == (uint64_t) kNFf * f.gu_row && f.down_off == 2 * f.up_off && f.bytes > f.down_off &&

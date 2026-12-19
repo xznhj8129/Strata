@@ -57,6 +57,7 @@
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_nibble.hpp"
+namespace strata::kernels { void native_expert_fp32_build(const unsigned long long* ptr, int n); }   // STRATA_EXP_D, iq_kernels.cu
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/lookup_default.hpp"
 #include "strata/core/serve_stop_bound.hpp"
@@ -3582,7 +3583,7 @@ struct NibbleCache {
             return false;
         };
         if (!m2("transcoder", nib::transcode(L, staging, k, d_ptrs + n, d_bad + layer, (void*) stream))) return false;
-        for (int64_t i = 0; i < k && e == cudaSuccess; ++i)
+        for (int64_t i = 0; !L.astra && i < k && e == cudaSuccess; ++i)
             e = cudaMemcpyAsync((uint8_t*) (uintptr_t) h_ptrs[n + i] + nib::kDownOff,
                                 staging + (uint64_t) i * L.raw_bytes + L.raw_down_off, (size_t) L.down_bytes,
                                 cudaMemcpyDeviceToDevice, stream);
@@ -3657,7 +3658,7 @@ struct NibbleCache {
             return false;
         }
         const char* why = nib::hash_host(got.data(), L.hashed) != h ? "the device slot hash differs from the host reference"
-                        : std::memcmp(got.data() + nib::kDownOff, raw + L.raw_down_off, (size_t) L.down_bytes) != 0
+                        : !L.astra && std::memcmp(got.data() + nib::kDownOff, raw + L.raw_down_off, (size_t) L.down_bytes) != 0
                             ? "the down rows differ from the GGUF blob's"
                             : nullptr;
         if (why != nullptr) {
@@ -3739,7 +3740,9 @@ std::string nibble_refusal(const Options& o) {
             (void) cudaGetLastError();
             return "cannot read CUDA" + std::to_string(d) + "'s properties";
         }
-        if (p.major != 6 || p.minor != 0)
+        if (nib::astra_requested()) {
+            if (count!=1 || p.major!=5 || p.minor!=2) return "STRATA_ASTRA requires one visible SM52 card";
+        } else if (p.major != 6 || p.minor != 0)
             return "CUDA" + std::to_string(d) + " (" + p.name + ") is compute capability " + std::to_string(p.major) + "." +
                    std::to_string(p.minor) + ": the 4-bit slots are for compute capability 6.0 (GP100) only";
     }
@@ -6327,6 +6330,11 @@ int main(int argc, char** argv) {
     // is set before the first slot estimate and the adaptive tier is off (it swaps GGUF blobs in and out of slots).
     // The residency, the loans and the prompt chunk are checked where they are known (those refuse the start).
     const bool nib_asked = nib::config().on || nib::config().error.rfind("STRATA_EXPERT_NIBBLE=", 0) == 0;
+    if (nib::astra_requested() && (!nib_asked || strata::core::kCompiledGeometry.n_expert!=256 ||
+                                  strata::core::kCompiledGeometry.n_expert_used!=8)) {
+        std::fprintf(stderr,"STRATA_ASTRA requires STRATA_EXPERT_NIBBLE=1 and 256 experts\n");
+        return 1;
+    }
     const int64_t nib_chunk_asked = o.prefill_chunk;   // an explicit --prefill N must stay N (the chunking is in the bits)
     if (nib_asked) {
         std::string why = nibble_refusal(o);
@@ -6336,6 +6344,10 @@ int main(int argc, char** argv) {
                 why = "no layer of this pack is IQ2_S / IQ3_XXS / IQ3_S at 2560 x 640 among STRATA_EXPERT_NIBBLE_FMTS "
                       "and outside STRATA_EXPERT_NIBBLE_SKIP";
             if (why.empty()) (void) strata::prefill::Prefill::nibble_prompt_check(why);
+        }
+        if (nib::astra_requested() && !why.empty()) {
+            std::fprintf(stderr,"STRATA_ASTRA refused %s\n",why.c_str());
+            return 1;
         }
         if (!why.empty()) {
             // a warning, not a refusal: this start goes on as it would without the switch (the usual GGUF slots)
@@ -11967,6 +11979,18 @@ int main(int argc, char** argv) {
                                  "codes (%.2f s; every item round-tripped, every slot's GGUF blocks rebuilt and compared, "
                                  "slot hashes recorded); layer %d expert %d read back\n", (long long) nib_x.n, ls.size(),
                          nib_x.seconds, (int) profile[c].first, (int) profile[c].second);
+        }
+        {   // STRATA_EXP_D=1: FP32 copies of the most used IQ3_S experts
+            const auto& el = strata::kernels::cpu::expert_layout();
+            std::vector<unsigned long long> p;
+            for (int64_t i = 0; i < want; ++i) {
+                const int32_t l = profile[(size_t) i].first, e = profile[(size_t) i].second;
+                const int32_t slot = xcache.slot_of(l, e);
+                if (slot == strata::core::kNotResident || e >= 256 || el.fmt[(size_t) l].gu_type != 21 || el.fmt[(size_t) l].d_type != 21) continue;
+                if (p.size() < ((size_t) l + 1) * 256) p.resize(((size_t) l + 1) * 256, 0);
+                p[(size_t) l * 256 + (size_t) e] = (unsigned long long) xcache.device_slot(slot);
+            }
+            if (!p.empty()) strata::kernels::native_expert_fp32_build(p.data(), (int) p.size());
         }
         mem_mark("the profile fill");
         std::fprintf(stderr, "strata generate: pre-filled %lld of %lld slots from the profile in %.1f s (%.0f MB/s); "

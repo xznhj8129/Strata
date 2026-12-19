@@ -1215,6 +1215,7 @@ struct SmallTraits<Q50Block, 4> {
 template<>
 struct SmallTraits<Q80Block, 8> {
     using Block = Q80Block;
+    [[maybe_unused]] static constexpr int TYPE = 8;   // ggml type (for the interleaved kernels on sm_52)
     static constexpr int DIV = 32, T = 4, KBY = 1, BPI = 2 * WARPS * WARP / 8;
     __device__ static int kqs(int tid) { return 2 * (tid % 4); }
     struct W { int v[2]; float d0; };
@@ -2993,6 +2994,29 @@ struct IlQ6K {
             const int uc[2] = {u[0][c], u[1][c]};
             const float dc[2] = {d8[0][c], d8[1][c]};
             out[c] = FAST ? q6_q8_dot_fast(r.vl, vh, uc, r.sc0, r.sc1, d, dc) : q6_q8_dot_sc(r.vl, vh, uc, r.sc0, r.sc1, d, dc);
+        }
+    }
+};
+
+// Q8_0 (type 8) for the interleaved kernels (Maxwell sm_52): same per-lane block assignment, dot expression and
+// reduction order as SmallTraits<Q80Block, 8>::apply, so every output is bitwise native_mmvq's.
+struct IlQ80 {
+    using F = SmallTraits<Q80Block, 8>;
+    static constexpr bool PM = false;
+    static constexpr bool HAS_PF = false;
+    template <int NC, class X>
+    __device__ static void apply(const F::W& r, const X& x, int kby, int iqs, float (&out)[NC]) {
+        int u0[NC], u1[NC];
+        x.u(kby, iqs, u0);
+        x.u(kby, iqs + 1, u1);
+        float d1[NC];
+        x.scales(kby, d1);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            int sumi = 0;
+            sumi = STRATA_DP4A(r.v[0], u0[c], sumi);
+            sumi = STRATA_DP4A(r.v[1], u1[c], sumi);
+            out[c] = r.d0 * d1[c] * float(sumi);
         }
     }
 };
@@ -5247,6 +5271,16 @@ constexpr IlRows kIlRows_70[] = {
     {14, {{0, 1, 1, 1, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q6_K
     {11, {{0, 1, 2, 2, 2}, {0, 1, 2, 2, 2}, {0, 1, 1, 2, 2}}},   // Q3_K
 };
+// Maxwell (sm_52), measured on the M6000 (4-bit dots are emulated by four vmad): q4_lite dense shapes 2048x8192,
+// 4096x2048, 2048x4096, shared expert 2048x512 / 512x2048, Q6_K head 2048x248320, T=2..8 (mmvq_il_parity --bench;
+// each cell bitwise native_mmvq).  Q5_K/Q4_K rows 2 spill at 6+ columns, so those use 1 row there; Q8_0 is new.
+constexpr IlRows kIlRows_52[] = {
+    {23, {{2, 2, 4, 4, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // IQ4_XS
+    {12, {{0, 2, 4, 4, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q4_K
+    {13, {{0, 4, 4, 4, 2}, {0, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // Q5_K
+    {14, {{0, 0, 2, 2, 2}, {0, 4, 4, 4, 4}, {2, 4, 4, 2, 4}}},   // Q6_K
+    {8,  {{1, 4, 2, 2, 2}, {1, 4, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q8_0
+};
 // Pascal (sm_60), read off mmvq_il_parity --bench --emit-table on a Tesla P100-PCIE-16GB (three runs, identical
 // tables), the same 3% rule.  Pascal has no dp4a (strata_dp4a: four vmad), so the kernels are compute-bound and more rows a
 // warp (weights and activations reused across rows) win 15-35% on the large shapes.  Bitwise equal to native_mmvq.
@@ -5379,6 +5413,14 @@ constexpr IlRows kIlRows_75[] = {
 // Blackwell (sm_120) with mmvq_il_parity --bench --emit-table; other cards have no table yet and keep native_mmvq's
 // kernels at 5+ columns.  STRATA_MMVQ_IL_WIDE=0 turns the 5-8 column path off.
 struct IlRows58 { int type; uint8_t r[4][5]; };
+// Maxwell (sm_52), 5-8 columns (a verify window of 5+: rows 4 runs as 2 there), measured as kIlRows_52.
+constexpr IlRows58 kIlRows58_52[] = {
+    {23, {{2, 2, 2, 2, 2}, {2, 1, 2, 2, 2}, {2, 1, 4, 4, 2}, {2, 1, 2, 4, 2}}},   // IQ4_XS (ncols 5,6,7,8)
+    {12, {{0, 2, 2, 2, 2}, {0, 2, 2, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // Q4_K
+    {13, {{2, 2, 2, 2, 2}, {1, 1, 1, 1, 1}, {1, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // Q5_K
+    {14, {{2, 4, 4, 4, 2}, {2, 2, 4, 2, 2}, {0, 4, 4, 4, 1}, {2, 2, 2, 2, 2}}},   // Q6_K
+    {8,  {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // Q8_0
+};
 constexpr IlRows58 kIlRows58_120[] = {   // 4 = 2 rows a warp here (launch_il_rows)
     {23, {{0, 4, 4, 4, 4}, {0, 4, 2, 4, 2}, {0, 4, 2, 4, 2}, {0, 4, 2, 2, 2}}},   // IQ4_XS
     {12, {{0, 2, 4, 4, 4}, {0, 4, 4, 4, 4}, {0, 2, 2, 2, 2}, {0, 4, 2, 4, 4}}},   // Q4_K
@@ -5411,6 +5453,7 @@ constexpr IlRows58 kIlRows58_86[] = {   // RTX 3090 Ti (sm_86, STRATA_RTX30_Q4=1
 #endif  // STRATA_RTX30_CUDA
 struct Il58Arch { int cc; const IlRows58* t; size_t n; };
 constexpr Il58Arch kIl58Arch[] = {
+    {52, kIlRows58_52, sizeof(kIlRows58_52) / sizeof(IlRows58)},
     {70, kIlRows58_70, sizeof(kIlRows58_70) / sizeof(IlRows58)},
     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
 #ifdef STRATA_RTX30_CUDA
@@ -5427,6 +5470,14 @@ constexpr Il1Rows kIl1Rows_86[] = {
 // Ada (sm_89): the RTX 4070 and the RTX 4080 runs gave the same one-column row (only Q3_K takes the interleaved kernel)
 constexpr Il1Rows kIl1Rows_89[] = {
     {11, {0, 0, 1, 1, 1}},   // Q3_K
+};
+// Maxwell (sm_52), one column (T=1), measured on the M6000 like kIlRows_52: Q4_K 2048x8192 82.2 -> 53.0 us,
+// 2048x4096 42.9 -> 30.9 us, 4096x2048 34.2 -> 32.3 us; IQ4_XS 2048x8192 64.4 -> 49.6 us; Q5_K 2048x8192 85.8 -> 68.4 us.
+constexpr Il1Rows kIl1Rows_52[] = {
+    {23, {0, 0, 4, 4, 2}},   // IQ4_XS
+    {12, {0, 1, 4, 4, 2}},   // Q4_K
+    {13, {0, 0, 0, 2, 2}},   // Q5_K
+    {14, {0, 0, 0, 0, 0}},   // Q6_K: the single-column head kernel already streams at the memory ceiling
 };
 // Tesla P40 (sm_61), the same three runs: IQ4_XS 2560x10240 102 -> 58 us, the Q5_K head 1754 -> 1507 us
 constexpr Il1Rows kIl1Rows_61[] = {
@@ -5448,6 +5499,7 @@ constexpr Il1Rows kIl1Rows_70[] = {   // V100-SXM2-16GB (200W/1020MHz, two runs 
 };
 struct Il1Arch { int cc; const Il1Rows* t; size_t n; };
 constexpr Il1Arch kIl1Arch[] = {
+    {52, kIl1Rows_52, sizeof(kIl1Rows_52) / sizeof(Il1Rows)},
     {70, kIl1Rows_70, sizeof(kIl1Rows_70) / sizeof(Il1Rows)},
     {80, kIl1Rows_80, sizeof(kIl1Rows_80) / sizeof(Il1Rows)},
     {61, kIl1Rows_61, sizeof(kIl1Rows_61) / sizeof(Il1Rows)},
@@ -5473,6 +5525,7 @@ bool il_89_opt_in() {
 }
 struct IlArch { int cc; const IlRows* t; size_t n; };
 constexpr IlArch kIlArch[] = {
+    {52, kIlRows_52, sizeof(kIlRows_52) / sizeof(IlRows)},   // Maxwell: measured on a Quadro M6000 (sm_52)
     {60, kIlRows_60, sizeof(kIlRows_60) / sizeof(IlRows)},   // Pascal GP100: measured on a Tesla P100
     {61, kIlRows_61, sizeof(kIlRows_61) / sizeof(IlRows)},   // Pascal with dp4a: measured on a Tesla P40
     {75, kIlRows_75, sizeof(kIlRows_75) / sizeof(IlRows)},   // Turing: measured on an RTX 2080 Ti
@@ -5659,6 +5712,8 @@ bool sm60_table_on() { const char* v = std::getenv("STRATA_SM60_TABLE"); return 
 // Pascal (sm_61: Tesla P40 / P4, GTX 10 series; native dp4a): the same interleaved kernels (bitwise equal to
 // native_mmvq's, mmvq_il_parity), its own table kIlRows_61.  STRATA_SM61_TABLE=0 keeps native_mmvq's kernels.
 bool sm61_table_on() { const char* v = std::getenv("STRATA_SM61_TABLE"); return v == nullptr || std::atoi(v) != 0; }
+// Maxwell (sm_52): the interleaved kernels, with the kIlRows_52 table below.  STRATA_SM52_TABLE=0 keeps native_mmvq's kernels.
+bool sm52_table_on() { const char* v = std::getenv("STRATA_SM52_TABLE"); return v == nullptr || std::atoi(v) != 0; }
 bool il_arch_ok() {
 #if defined(__HIPCC__)
     static const bool opt = [] {
@@ -5684,6 +5739,7 @@ bool il_arch_ok() {
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
         ok[dev] = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                    (major >= 8 || (major == 7 && minor < 5 && sm70_opt_in()) || (major == 7 && minor == 5 && sm75_il_on(major, minor)) ||
+                    (major == 5 && minor == 2 && sm52_table_on()) ||
                     (major == 6 && minor == 0 && sm60_table_on()) || (major == 6 && minor == 1 && sm61_table_on()))) ? 1 : -1;
     }
     return ok[dev] > 0;
@@ -5701,7 +5757,7 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
         return false;
     }
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&
-           (ggml_type == 23 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 11);
+           (ggml_type == 8 || ggml_type == 23 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 11);
 }
 
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
@@ -5720,6 +5776,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     validate_stream(stream);
     const auto s = static_cast<cudaStream_t>(stream);
     switch (ggml_type) {
+    case 8:  launch_il_rows<IlQ80>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
     case 23: launch_il_rows<IlIQ4XS>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
     case 12: launch_il_rows<IlQ4K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
     case 13: launch_il_rows<IlQ5K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;

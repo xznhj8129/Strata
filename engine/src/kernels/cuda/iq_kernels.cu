@@ -8255,6 +8255,11 @@ int exp_mode() {
         // IQ4_XS 328 -> 261 us, bitwise equal); STRATA_SM61_TABLE=0 keeps the CUDA layout
         const char* sm61 = std::getenv("STRATA_SM61_TABLE");
         const bool p40 = major == 6 && minor == 1 && (sm61 == nullptr || std::atoi(sm61) != 0);
+        // Maxwell (sm_52, M6000): mode 8 as well, on by default. Measured on the q4_lite shape (H=2048, FF=512,
+        // Qwen4-35B-A3B IQ3_S/IQ3_XXS) with the standalone sm52 grouped-expert benchmark: a grouped call
+        // (gate/up+down, 22 groups x 1 entry) 581 -> 324 us, bitwise equal; STRATA_SM52_TABLE=0 keeps the CUDA layout.
+        const char* sm52 = std::getenv("STRATA_SM52_TABLE");
+        const bool m6000 = major == 5 && minor == 2 && (sm52 == nullptr || std::atoi(sm52) != 0);
         const char* sm121 = std::getenv("STRATA_SM121_PERF");
         const bool gb10 = strata::is_sm121(major, minor) && !strata::qwen_defaults_026() &&
                           (sm121 == nullptr || std::atoi(sm121) != 0);
@@ -8264,7 +8269,7 @@ int exp_mode() {
         // (off unless STRATA_SM75_PERF=1; STRATA_SM75_EXP=0 / 1 forces it off / on)
         const bool turing = strata::sm75_switch("STRATA_SM75_EXP", major, minor);
         const bool kqp_sm80_tc = (major >= 8) && (strata::core::kqp_parallel_active() || strata::core::kqp_cuda_active());
-        per_dev[dev] = 1 + ((major == 7 && minor < 5 && sm70 != nullptr && std::atoi(sm70) != 0) || p100 || p40 || gb10 || kqp_sm80_tc ? 8 : turing ? 4 : kExpModeDefault);
+        per_dev[dev] = 1 + ((major == 7 && minor < 5 && sm70 != nullptr && std::atoi(sm70) != 0) || p100 || p40 || m6000 || gb10 || kqp_sm80_tc ? 8 : turing ? 4 : kExpModeDefault);
     }
     return per_dev[dev] - 1;
 #endif

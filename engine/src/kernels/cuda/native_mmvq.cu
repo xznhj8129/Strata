@@ -54,6 +54,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -4813,6 +4814,8 @@ void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
     native_q4_k_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+static bool fp32_il_q6(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int T, cudaStream_t s);   // STRATA_FP32_IL=2
+
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -4825,6 +4828,7 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
+    if (fp32_il_q6(weights, x_q8_1, y, n_in, n_out, ncols, static_cast<cudaStream_t>(stream))) { launch_check(); return; }
     if (rdna_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     STRATA_WAVE_MMVQ(Q6KTraits)
     if (ncols > 1) {
@@ -5747,6 +5751,300 @@ bool il_arch_ok() {
 }
 }  // namespace
 
+// STRATA_FP32_IL=1: Q5_K dense rows in the layout of the FP32 kernel (lead/texfma3.cu, LDG_I2F; section 14 of the
+// lead's RESULTS.md): codes as interleaved bytes, the 6-bit scale and minimum as uchar2 for each 32 codes, d and
+// -dmin as FP32 for each 256.  Keyed by the weight pointer; the activations are the q8_1 blocks times their scale.
+template <int T, int R>
+__launch_bounds__(32)
+__global__ void native_fp32_il_q5k_kernel(const unsigned* __restrict__ pw, const uchar2* __restrict__ psc,
+                                          const float2* __restrict__ pd, const float4* __restrict__ a,
+                                          const float* __restrict__ as, float* __restrict__ y, int n_in, int n_out, int G) {
+    // No row clamp: n_out is a multiple of 8 (checked at load). A clamp here makes 3 tokens 1.5 times slower on sm_52.
+    const int lane = int(threadIdx.x), row0 = int(blockIdx.x) * R;
+    float acc[R][T] = {};
+    for (int set = 0; set < G / 32; ++set) {
+        const int g = set * 32 + lane;
+        float p[R][T] = {};
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            float4 x[T];
+#pragma unroll
+            for (int t = 0; t < T; ++t) x[t] = a[t * (n_in / 4) + set * 256 + u * 32 + lane];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int row = row0 + r;
+                const unsigned v = pw[size_t(row) * (n_in / 4) + set * 256 + u * 32 + lane];
+                const float4 q = make_float4(float(v & 255), float(v >> 8 & 255), float(v >> 16 & 255), float(v >> 24));
+#pragma unroll
+                for (int t = 0; t < T; ++t) { float z = __fmaf_rn(q.x, x[t].x, p[r][t]); z = __fmaf_rn(q.y, x[t].y, z); z = __fmaf_rn(q.z, x[t].z, z); p[r][t] = __fmaf_rn(q.w, x[t].w, z); }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int row = row0 + r;
+            const uchar2 c = psc[size_t(row) * G + g];
+            const float2 d = pd[size_t(row) * (G / 8) + g / 8];
+            const float sc = float(c.x) * d.x, mn = float(c.y) * d.y;
+#pragma unroll
+            for (int t = 0; t < T; ++t) acc[r][t] = __fmaf_rn(mn, as[g * T + t], __fmaf_rn(sc, p[r][t], acc[r][t]));
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float v = acc[r][t];
+#pragma unroll
+            for (int d = 16; d; d /= 2) v += __shfl_down_sync(0xffffffffu, v, d);
+            if (lane == 0) y[size_t(t) * n_out + row0 + r] = v;
+        }
+}
+
+// Plain q8_1 blocks of T columns -> interleaved FP32 activations a (T x n_in / 4 float4) and group sums as (G x T).
+__global__ void native_fp32_il_act_kernel(const Q81Block* __restrict__ xq, float4* __restrict__ a, float* __restrict__ as,
+                                          int n_in, int T, int G) {
+    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    if (i >= G * T) return;
+    const int g = i % G, t = i / G;
+    const Q81Block& b = xq[size_t(t) * G + g];
+    const float d = __low2float(b.ds);
+    const int base = t * (n_in / 4) + (g / 32) * 256 + (g % 32);
+    float sum = 0.0f;
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        const float4 v = make_float4(float(b.qs[u * 4]) * d, float(b.qs[u * 4 + 1]) * d,
+                                     float(b.qs[u * 4 + 2]) * d, float(b.qs[u * 4 + 3]) * d);
+        a[base + u * 32] = v;
+        sum += v.x + v.y + v.z + v.w;
+    }
+    as[g * T + t] = sum;
+}
+
+__device__ __forceinline__ void fp32_il_scale_min(int j, const uint8_t* q, uint8_t& sc, uint8_t& mn) {
+    if (j < 4) {
+        sc = q[j] & 63;
+        mn = q[j + 4] & 63;
+    } else {
+        sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        mn = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+// Q5_K blocks of n_out rows -> the FP32 kernel's layout (one thread for each group of 32 codes).
+__global__ void native_fp32_il_build_kernel(const Q5KBlock* __restrict__ w, unsigned* __restrict__ codes,
+                                            uchar2* __restrict__ sc, float2* __restrict__ dm, int n_in, int n_out, int G) {
+    const size_t i = size_t(blockIdx.x) * QUANT_THREADS + size_t(threadIdx.x);
+    if (i >= size_t(n_out) * G) return;
+    const int row = int(i / G), g = int(i % G), b = g / 8, j = g % 8;
+    const Q5KBlock& blk = w[size_t(row) * (n_in / QK) + b];
+    const uint8_t* ql = blk.qs + 32 * (j / 2);
+    const uint8_t* qh = blk.qh;
+    const int nib = 4 * (j % 2), bit = 1 << j;
+    const size_t base = size_t(row) * (n_in / 4) + size_t(g / 32) * 256 + size_t(g % 32);
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        unsigned v = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int l = u * 4 + k;
+            const unsigned q = unsigned((ql[l] >> nib) & 0xF) | (qh[l] & bit ? 16u : 0u);
+            v |= q << (8 * k);
+        }
+        codes[base + size_t(u) * 32] = v;
+    }
+    uint8_t s, m;
+    fp32_il_scale_min(j, blk.scales, s, m);
+    sc[size_t(row) * G + g] = make_uchar2(s, m);
+    if (j == 0) {
+        const float2 d = __half22float2(blk.dm);
+        dm[size_t(row) * (G / 8) + b] = make_float2(d.x, -d.y);
+    }
+}
+
+// STRATA_FP32_IL=2: Q6_K as bytes (lead/junkyard_q6.cu). One PRMT puts a code at bits 16-23 under 0x43000000: the float 128 + code.
+// The 128 and the -32 of Q6_K are in the start value of each 16-code partial sum: -160 * activation sum. n_out must be a multiple of 8.
+template <int T, int R, int N> __global__ __launch_bounds__(32) void native_fp32_il_q6k_kernel(const unsigned *__restrict__ pw, const char2 *__restrict__ psc, const float *__restrict__ pd, const float4 *__restrict__ a, const float2 *__restrict__ as, float *__restrict__ y, int M) {
+    constexpr int G = N / 32; const int lane = threadIdx.x, row0 = blockIdx.x * R; float acc[R][T] = {};
+    for (int set = 0; set < G / 32; ++set) {
+        const int g = set * 32 + lane; float2 s[T]; char2 c[R]; float d[R];
+#pragma unroll
+        for (int t = 0; t < T; ++t) s[t] = as[(set * T + t) * 32 + lane];
+#pragma unroll
+        for (int r = 0; r < R; ++r) { c[r] = psc[size_t(row0 + r) * G + g]; d[r] = pd[size_t(row0 + r) * (G / 8) + g / 8]; }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float p[R][T];
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int t = 0; t < T; ++t) p[r][t] = h ? s[t].y : s[t].x;
+#pragma unroll
+            for (int u = h * 4; u < h * 4 + 4; ++u) {
+                float4 x[T];
+#pragma unroll
+                for (int t = 0; t < T; ++t) x[t] = a[t * (N / 4) + set * 256 + u * 32 + lane];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const unsigned v = pw[size_t(row0 + r) * (N / 4) + set * 256 + u * 32 + lane]; float4 q;
+                    q = make_float4(__uint_as_float(__byte_perm(v, 0x43000000u, 0x7044)), __uint_as_float(__byte_perm(v, 0x43000000u, 0x7144)), __uint_as_float(__byte_perm(v, 0x43000000u, 0x7244)), __uint_as_float(__byte_perm(v, 0x43000000u, 0x7344)));
+#pragma unroll
+                    for (int t = 0; t < T; ++t) { float z = __fmaf_rn(q.x, x[t].x, p[r][t]); z = __fmaf_rn(q.y, x[t].y, z); z = __fmaf_rn(q.z, x[t].z, z); p[r][t] = __fmaf_rn(q.w, x[t].w, z); }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) { const float sc = float(h ? c[r].y : c[r].x) * d[r];
+#pragma unroll
+                for (int t = 0; t < T; ++t) acc[r][t] = __fmaf_rn(sc, p[r][t], acc[r][t]); }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int t = 0; t < T; ++t) { float v = acc[r][t];
+#pragma unroll
+            for (int d = 16; d; d /= 2) v += __shfl_down_sync(0xffffffffu, v, d);
+            if (lane == 0) y[size_t(t) * M + row0 + r] = v; }
+}
+
+// q8_1 blocks of T columns -> interleaved FP32 activations and, for each 16 codes, -160 * their sum.
+__global__ void native_fp32_il_act6_kernel(const Q81Block* __restrict__ xq, float4* __restrict__ a, float2* __restrict__ as,
+                                           int n_in, int T, int G) {
+    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    if (i >= G * T) return;
+    const int g = i % G, t = i / G;
+    const Q81Block& b = xq[size_t(t) * G + g];
+    const float d = __low2float(b.ds);
+    float sum[2] = {};
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        const float4 v = make_float4(float(b.qs[u * 4]) * d, float(b.qs[u * 4 + 1]) * d, float(b.qs[u * 4 + 2]) * d, float(b.qs[u * 4 + 3]) * d);
+        a[t * (n_in / 4) + (g / 32) * 256 + (g % 32) + u * 32] = v;
+        sum[u / 4] += v.x + v.y + v.z + v.w;
+    }
+    as[((g / 32) * T + t) * 32 + g % 32] = make_float2(-160.0f * sum[0], -160.0f * sum[1]);
+}
+
+// Q6_K blocks of n_out rows -> the byte layout of native_fp32_il_q6k_kernel (one thread for each 32 codes).
+__global__ void native_fp32_il_build6_kernel(const Q6KBlock* __restrict__ w, unsigned* __restrict__ codes, char2* __restrict__ sc,
+                                             float* __restrict__ dm, int n_in, int n_out, int G) {
+    const size_t i = size_t(blockIdx.x) * QUANT_THREADS + size_t(threadIdx.x);
+    if (i >= size_t(n_out) * G) return;
+    const int row = int(i / G), g = int(i % G), b = g / 8, j = g % 8, part = j % 4;
+    const Q6KBlock& blk = w[size_t(row) * (n_in / QK) + b];
+    const uint8_t* ql = blk.ql + 64 * (j / 4) + 32 * (part & 1);
+    const uint8_t* qh = blk.qh + 32 * (j / 4);
+    const size_t base = size_t(row) * (n_in / 4) + size_t(g / 32) * 256 + size_t(g % 32);
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        unsigned v = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { const int l = u * 4 + k; v |= (unsigned(ql[l] >> (part & 2 ? 4 : 0) & 15) | unsigned(qh[l] >> (2 * part) & 3) << 4) << (8 * k); }
+        codes[base + size_t(u) * 32] = v;
+    }
+    sc[size_t(row) * G + g] = make_char2(blk.scales[2 * j], blk.scales[2 * j + 1]);
+    if (j == 0) dm[size_t(row) * (G / 8) + b] = __half2float(blk.d);
+}
+
+namespace {
+struct Fp32IlEntry {
+    const void* key;
+    unsigned* codes;
+    uchar2* sc;
+    float2* dm;
+    float4* act;
+    float* asum;
+    int n_in, n_out, G, type;
+};
+std::vector<Fp32IlEntry> g_fp32_il;
+int fp32_il_on() {
+    static const int on = [] { const char* v = std::getenv("STRATA_FP32_IL"); return v != nullptr ? std::atoi(v) : 0; }();   // 1: Q5_K, 2: Q5_K and Q6_K
+    return on;
+}
+template <int N> void fp32_il_q6_launch(const Fp32IlEntry& e, int T, float* y, cudaStream_t s) {
+    const unsigned* c = e.codes; const char2* sc = reinterpret_cast<const char2*>(e.sc); const float* d = reinterpret_cast<const float*>(e.dm); const float2* as = reinterpret_cast<const float2*>(e.asum);
+    const unsigned b8 = unsigned(e.n_out / 8), b4 = unsigned(e.n_out / 4);
+    if (T == 1) native_fp32_il_q6k_kernel<1, 8, N><<<b8, 32, 0, s>>>(c, sc, d, e.act, as, y, e.n_out);
+    else if (T == 2) native_fp32_il_q6k_kernel<2, 4, N><<<b4, 32, 0, s>>>(c, sc, d, e.act, as, y, e.n_out);
+    else if (T == 3) native_fp32_il_q6k_kernel<3, 8, N><<<b8, 32, 0, s>>>(c, sc, d, e.act, as, y, e.n_out);
+    else if (T == 4) native_fp32_il_q6k_kernel<4, 8, N><<<b8, 32, 0, s>>>(c, sc, d, e.act, as, y, e.n_out);
+    else if (T == 5) native_fp32_il_q6k_kernel<5, 4, N><<<b4, 32, 0, s>>>(c, sc, d, e.act, as, y, e.n_out);
+    else native_fp32_il_q6k_kernel<6, 4, N><<<b4, 32, 0, s>>>(c, sc, d, e.act, as, y, e.n_out);
+}
+}  // namespace
+
+// Make the layouts once at model load: allocation, VRAM query and the unpack kernels run here, never in the launcher
+// (the verify windows are captured as CUDA graphs, where allocation and queries are illegal). Declared by the caller in
+// native_dense.cpp (the public header does not change: no rebuild of its other dependents).
+static bool fp32_il_q6(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int T, cudaStream_t s) {
+    if (T < 1 || T > 6) return false;
+    for (const Fp32IlEntry& e : g_fp32_il) {
+        if (e.type != 14 || e.key != weights || e.n_in != n_in || e.n_out != n_out) continue;
+        const int rest = n_out % 8, whole = n_out - rest;   // the draft head has 106299 rows: the last 3 go to the integer kernel
+        if (rest != 0 && T != 1) return false;
+        native_fp32_il_act6_kernel<<<(e.G * T + QUANT_THREADS - 1) / QUANT_THREADS, QUANT_THREADS, 0, s>>>(static_cast<const Q81Block*>(x_q8_1), e.act, reinterpret_cast<float2*>(e.asum), n_in, T, e.G);
+        if (n_in == 2048) fp32_il_q6_launch<2048>(e, T, y, s); else fp32_il_q6_launch<4096>(e, T, y, s);
+        if (rest != 0) native_q6_k_mmvq(static_cast<const uint8_t*>(weights) + size_t(whole) * (n_in / 256) * sizeof(Q6KBlock), x_q8_1, y + whole, n_in, rest, 1, s);
+        return true;
+    }
+    return false;
+}
+void native_fp32_il_prepare(const void* const* weights, const int* types, const int* n_in, const int* n_out, int count, void* stream) {
+    if (!fp32_il_on() || il_cc() != 52) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    // Called for the dense matrices and for each head: layouts add up. Test code: they are never freed, one model for each process.
+    const auto s = static_cast<cudaStream_t>(stream);
+    const size_t kMinFree = size_t(1536) * 1024 * 1024;   // 1.5 GB
+    size_t made = 0, bytes = 0;
+    for (int i = 0; i < count; ++i) {
+        const void* w = weights[i];
+        const int ni = n_in[i], no = n_out[i];
+        if (ni <= 0 || no <= 0 || ni % 1024 != 0 || (no % 8 != 0 && types[i] != 14)) continue;   // the kernel needs whole 1024-code chunks and whole sets of 8 rows
+        const bool q6 = types[i] == 14;
+        if (q6 && (fp32_il_on() < 2 || (ni != 2048 && ni != 4096))) continue;
+        bool dup = false;
+        for (const Fp32IlEntry& e : g_fp32_il) dup = dup || e.key == w;
+        if (dup) continue;
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < kMinFree) { cudaGetLastError(); continue; }
+        const int G = ni / 32;
+        Fp32IlEntry e{};
+        e.key = w;
+        e.n_in = ni;
+        e.n_out = no;
+        e.G = G;
+        e.type = types[i];
+        const size_t codes_b = size_t(no) * ni;
+        const size_t sc_b = size_t(no) * G * sizeof(uchar2);
+        const size_t dm_b = size_t(no) * (G / 8) * sizeof(float2);
+        const size_t act_b = size_t(6) * ni * sizeof(float);
+        const size_t as_b = size_t(G) * 6 * sizeof(float2);
+        const bool ok = cudaMalloc(&e.codes, codes_b) == cudaSuccess && cudaMalloc(&e.sc, sc_b) == cudaSuccess &&
+                        cudaMalloc(&e.dm, dm_b) == cudaSuccess && cudaMalloc(&e.act, act_b) == cudaSuccess &&
+                        cudaMalloc(&e.asum, as_b) == cudaSuccess;
+        if (!ok) {
+            cudaGetLastError();
+            cudaFree(e.codes); cudaFree(e.sc); cudaFree(e.dm); cudaFree(e.act); cudaFree(e.asum);
+            continue;
+        }
+        const unsigned grid = unsigned((size_t(no) * G + QUANT_THREADS - 1) / QUANT_THREADS);
+        if (q6) native_fp32_il_build6_kernel<<<grid, QUANT_THREADS, 0, s>>>(static_cast<const Q6KBlock*>(w), e.codes, reinterpret_cast<char2*>(e.sc), reinterpret_cast<float*>(e.dm), ni, no, G);
+        else native_fp32_il_build_kernel<<<grid, QUANT_THREADS, 0, s>>>(static_cast<const Q5KBlock*>(w), e.codes, e.sc, e.dm,
+                                                                  ni, no, G);
+        if (cudaGetLastError() != cudaSuccess) {
+            cudaGetLastError();
+            cudaFree(e.codes); cudaFree(e.sc); cudaFree(e.dm); cudaFree(e.act); cudaFree(e.asum);
+            continue;
+        }
+        g_fp32_il.push_back(e);
+        ++made;
+        bytes += codes_b + sc_b + dm_b + act_b + as_b;
+    }
+    if (cudaStreamSynchronize(s) != cudaSuccess) cudaGetLastError();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "strata: STRATA_FP32_IL=1: %zu Q5_K and Q6_K dense matrices got a layout, %.1f MiB, %.1f ms\n",
+                 made, bytes / 1048576.0, ms);
+}
+
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
     // When coalesced INT8 Tensor Core dense GEMM covers this shape (T >= min_t, n_out >= 1024), decline native_mmvq_il
@@ -5775,6 +6073,32 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     validate_pointer(y);
     validate_stream(stream);
     const auto s = static_cast<cudaStream_t>(stream);
+    if (ggml_type == 14 && !g_fp32_il.empty() && fp32_il_q6(weights, x_q8_1, y, n_in, n_out, ncols, s)) { launch_check(); return; }
+    if (ggml_type == 13 && ncols >= 2 && ncols <= 6 && !g_fp32_il.empty()) {   // STRATA_FP32_IL: a ready layout only
+        const Fp32IlEntry* e = nullptr;
+        for (const Fp32IlEntry& x : g_fp32_il)
+            if (x.key == weights && x.n_in == n_in && x.n_out == n_out) { e = &x; break; }
+        if (e != nullptr) {
+            validate_pointer(x_q8_1);
+            const int T = ncols, G = e->G;
+            native_fp32_il_act_kernel<<<(G * T + QUANT_THREADS - 1) / QUANT_THREADS, QUANT_THREADS, 0, s>>>(
+                static_cast<const Q81Block*>(x_q8_1), e->act, e->asum, n_in, T, G);
+            if (T >= 5) {
+                const unsigned blocks = unsigned(n_out / 4);   // 4 rows a warp at 5 and 6 tokens
+                if (T == 5) native_fp32_il_q5k_kernel<5, 4><<<blocks, 32, 0, s>>>(e->codes, e->sc, e->dm, e->act, e->asum, y, n_in, n_out, G);
+                else native_fp32_il_q5k_kernel<6, 4><<<blocks, 32, 0, s>>>(e->codes, e->sc, e->dm, e->act, e->asum, y, n_in, n_out, G);
+            } else if (T >= 3) {
+                const unsigned blocks = unsigned(n_out / 8);   // 8 rows a warp at 3 and 4 tokens
+                if (T == 3) native_fp32_il_q5k_kernel<3, 8><<<blocks, 32, 0, s>>>(e->codes, e->sc, e->dm, e->act, e->asum, y, n_in, n_out, G);
+                else native_fp32_il_q5k_kernel<4, 8><<<blocks, 32, 0, s>>>(e->codes, e->sc, e->dm, e->act, e->asum, y, n_in, n_out, G);
+            } else {
+                const unsigned blocks = unsigned(n_out / 4);   // 4 rows a warp at 2 tokens
+                native_fp32_il_q5k_kernel<2, 4><<<blocks, 32, 0, s>>>(e->codes, e->sc, e->dm, e->act, e->asum, y, n_in, n_out, G);
+            }
+            launch_check();
+            return;
+        }
+    }
     switch (ggml_type) {
     case 8:  launch_il_rows<IlQ80>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
     case 23: launch_il_rows<IlIQ4XS>(r, weights, x_il, y, n_in, n_out, ncols, s); break;

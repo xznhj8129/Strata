@@ -1078,9 +1078,30 @@ __global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ in, float* __res
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __uint_as_float((uint32_t) in[i] << 16);
 }
+// Eight values per thread, two float4 stores: the scalar form ran at a fraction of the card's bandwidth and sits
+// in front of every BF16 dense projection of the FP32 path (HC, PLE, router, GDN alpha/beta).
+__global__ void bf16_to_f32_vec_kernel(const uint4* __restrict__ in, float4* __restrict__ out, int64_t n8) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n8) return;
+    const uint4 v = in[i];
+    const uint32_t w0 = v.x, w1 = v.y, w2 = v.z, w3 = v.w;
+    float4 a, b;
+    a.x = __uint_as_float(w0 << 16);          a.y = __uint_as_float(w0 & 0xffff0000u);
+    a.z = __uint_as_float(w1 << 16);          a.w = __uint_as_float(w1 & 0xffff0000u);
+    b.x = __uint_as_float(w2 << 16);          b.y = __uint_as_float(w2 & 0xffff0000u);
+    b.z = __uint_as_float(w3 << 16);          b.w = __uint_as_float(w3 & 0xffff0000u);
+    out[2 * i] = a;
+    out[2 * i + 1] = b;
+}
 void bf16_to_f32(const uint16_t* in, float* out, int64_t n, cudaStream_t st) {
     if (n <= 0) return;
-    bf16_to_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, out, n);
+    if ((n & 7) == 0 && (reinterpret_cast<uintptr_t>(in) & 15) == 0 && (reinterpret_cast<uintptr_t>(out) & 15) == 0) {
+        const int64_t n8 = n / 8;
+        bf16_to_f32_vec_kernel<<<(unsigned) ((n8 + 255) / 256), 256, 0, st>>>(reinterpret_cast<const uint4*>(in),
+                                                                             reinterpret_cast<float4*>(out), n8);
+    } else {
+        bf16_to_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, out, n);
+    }
 }
 #endif
 // The current device's compute capability as 10 * major + minor, per device (a layer split can mix cards); 0: not
@@ -1152,14 +1173,15 @@ void f16_to_f32(const uint16_t* in, float* out, int64_t n, cudaStream_t st) {
 }
 int g_dense_f32 = -1;   // gemm_set_dense_f32 (the parity test: 0 / 1 on any card); -1 = STRATA_DENSE_F32
 bool dense_f32_on() {
-    static const bool env = [] {
+    static const int env = [] {
         const char* v = std::getenv("STRATA_DENSE_F32");
-        return v != nullptr && std::atoi(v) != 0;
+        return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (g_dense_f32 >= 0) return g_dense_f32 != 0;
-    if (!env) return false;
     const int cc = current_cc();
-    return cc >= 60 && cc < 70;
+    if (cc >= 52 && cc < 60) return env < 0 ? true : env != 0;   // Maxwell 2 (M6000): on by default; =0 turns it off
+    if (cc >= 60 && cc < 70) return env > 0;                     // Pascal: opt-in as before
+    return false;                                                // sm_70 and newer: unchanged
 }
 // The smallest T taken for a weight of N rows and K columns (0: never): the measured shapes only - the 2560-column
 // qkv (10240 rows), query (12288) and gate (6144) projections and the 2560-row output projections (6144 and 4096
@@ -1170,6 +1192,12 @@ int64_t dense_f32_min_t(int64_t N, int64_t K) {
     if (K == 2560 && (N == 10240 || N == 12288)) return 256;
     if (K == 2560 && N == 6144) return 512;
     if (N == 2560 && (K == 6144 || K == 4096)) return 4096;
+    // Qwen4 q4_lite dense projections (K 2048 / 4096), measured on a Quadro M6000 (sm_52, cuBLAS 12.9):
+    // the FP32 route including both widenings is faster from these T (N 8192: 0.74-0.94 of the FP16 call at
+    // T 3891-8192; N 4096: 0.75-0.93 from 3072; N 2048, K 4096: 0.83-0.92 at 5500-6500 and 8192).
+    if (K == 2048 && N == 8192) return 1024;
+    if (K == 2048 && N == 4096) return 2048;
+    if (K == 4096 && N == 2048) return 5000;
     return 0;
 }
 #endif
@@ -1613,6 +1641,111 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 #endif
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx f16");
 }
+
+#if !defined(__HIPCC__)
+// STRATA_PF_BATCH (prefill.cpp, below sm_70): a bucket of experts' FP16 products in one cublasGemmBatchedEx call.
+// The pointer arrays live in device memory and the handle runs with CUBLAS_POINTER_MODE_DEVICE: host pointer arrays
+// returned success and then faulted the card (REPORTS/waveM/algoprobe).  Only host code: no device code changes.
+namespace {
+struct PfBatchCublas {
+    cublasHandle_t handle = nullptr;
+    float* d_alpha = nullptr;
+    float* d_beta = nullptr;
+};
+PfBatchCublas& pf_batch_cublas() {
+    static PfBatchCublas st;
+    return st;
+}
+
+// blockIdx.x = expert of the bucket, blockIdx.y = row stripe (several blocks per expert: buckets of a few experts
+// still fill the card): its `ne` (meta[2*i+1]) rows from the expert-ordered activations at row s0 (meta[2*i]) into
+// its padded slot of P rows, zeros after them.  Four rows per step: four loads in flight per thread.
+__global__ void pf_batch_pad_f16_kernel(const uint16_t* __restrict__ src, const int32_t* __restrict__ meta,
+                                        int64_t P, int64_t K, uint16_t* __restrict__ dst) {
+    const int i = blockIdx.x;
+    const int32_t s0 = meta[2 * i], ne = meta[2 * i + 1];
+    const uint16_t* s = src + (int64_t) s0 * K;
+    uint16_t* d = dst + (int64_t) i * P * K;
+    const int64_t v8 = K / 8;   // K is a multiple of 8 values (2048, 512)
+    const int64_t ny = gridDim.y;
+    for (int64_t r = (int64_t) blockIdx.y * 4; r < P; r += ny * 4) {
+        const uint4* sr[4];
+        uint4* dr[4];
+        bool in[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int64_t rq = r + q;
+            in[q] = rq < ne;
+            sr[q] = reinterpret_cast<const uint4*>(s + rq * K);
+            dr[q] = reinterpret_cast<uint4*>(d + rq * K);
+        }
+        for (int64_t j = threadIdx.x; j < v8; j += blockDim.x) {
+            uint4 v[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) v[q] = in[q] ? sr[q][j] : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) dr[q][j] = v[q];
+        }
+    }
+}
+
+// blockIdx.x = expert, blockIdx.y = element stripe: the `ne` result rows of its P-row padded product copied to its
+// own rows at s0 of dst.  Four float4 loads in flight per thread.
+__global__ void pf_batch_scatter_f32_kernel(const float* __restrict__ src, const int32_t* __restrict__ meta,
+                                            int64_t P, int64_t N, float* __restrict__ dst) {
+    const int i = blockIdx.x;
+    const int32_t s0 = meta[2 * i], ne = meta[2 * i + 1];
+    const float4* s4 = reinterpret_cast<const float4*>(src + (int64_t) i * P * N);
+    float4* d4 = reinterpret_cast<float4*>(dst + (int64_t) s0 * N);
+    const int64_t n4 = (int64_t) ne * N / 4;   // rows are contiguous (N a multiple of 4)
+    const int64_t stride = (int64_t) gridDim.y * blockDim.x;
+    int64_t j = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+    for (; j + 3 * stride < n4; j += 4 * stride) {
+        const float4 a = s4[j], b = s4[j + stride], c = s4[j + 2 * stride], e = s4[j + 3 * stride];
+        d4[j] = a; d4[j + stride] = b; d4[j + 2 * stride] = c; d4[j + 3 * stride] = e;
+    }
+    for (; j < n4; j += stride) d4[j] = s4[j];
+}
+}  // namespace
+
+void strata_pf_batch_pad_f16(const uint16_t* src, const int32_t* meta, int count, int64_t P, int64_t K,
+                             uint16_t* dst, void* stream) {
+    if (count <= 0) return;
+    pf_batch_pad_f16_kernel<<<dim3((unsigned) count, 8), 256, 0, (cudaStream_t) stream>>>(src, meta, P, K, dst);
+}
+
+void strata_pf_batch_scatter_f32(const float* src, const int32_t* meta, int count, int64_t P, int64_t N,
+                                 float* dst, void* stream) {
+    if (count <= 0) return;
+    pf_batch_scatter_f32_kernel<<<dim3((unsigned) count, 8), 256, 0, (cudaStream_t) stream>>>(src, meta, P, N, dst);
+}
+
+void strata_pf_batch_f16(int64_t M, int64_t T, int64_t K, const void* const* A, const void* const* B,
+                         void* const* C, int batch, void* stream) {
+    PfBatchCublas& st = pf_batch_cublas();
+    if (st.handle == nullptr) {
+        ck(cublasCreate(&st.handle), "cublasCreate (STRATA_PF_BATCH)");
+        const float one = 1.0f, zero = 0.0f;
+        if (cudaMalloc((void**) &st.d_alpha, sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**) &st.d_beta, sizeof(float)) != cudaSuccess ||
+            cudaMemcpy(st.d_alpha, &one, sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(st.d_beta, &zero, sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            std::fprintf(stderr, "prefill gemm: STRATA_PF_BATCH: cuBLAS device scalars: %s\n",
+                         cudaGetErrorString(cudaGetLastError()));
+            std::exit(1);
+        }
+        ck(cublasSetPointerMode(st.handle, CUBLAS_POINTER_MODE_DEVICE), "cublasSetPointerMode (STRATA_PF_BATCH)");
+    }
+    // A, B, C are device arrays of pointers (prefill.cpp uploads them through its pinned ring, on this stream)
+    ck(cublasSetStream(st.handle, (cudaStream_t) stream), "cublasSetStream (STRATA_PF_BATCH)");
+    ck(cublasGemmBatchedEx(st.handle, CUBLAS_OP_T, CUBLAS_OP_N, (int) M, (int) T, (int) K, st.d_alpha,
+                           (const void* const*) A, CUDA_R_16F, (int) K,
+                           (const void* const*) B, CUDA_R_16F, (int) K, st.d_beta,
+                           (void* const*) C, CUDA_R_32F, (int) M, batch, CUBLAS_COMPUTE_32F,
+                           CUBLAS_GEMM_DEFAULT),
+       "cublasGemmBatchedEx (STRATA_PF_BATCH)");
+}
+#endif  // !__HIPCC__
 
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int64_t T, int64_t N, int64_t K,

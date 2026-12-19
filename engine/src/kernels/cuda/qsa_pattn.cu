@@ -35,13 +35,29 @@ namespace strata::kernels {
 int pattn_mode() {
     static const int m = [] {
         const char* v = std::getenv("STRATA_PATTN_SM60");
-        const int x = v != nullptr && *v != '\0' ? std::atoi(v) : 0;
-        if (x == 0) return 0;
+        const bool set = v != nullptr && *v != '\0';
+        const int x = set ? std::atoi(v) : 0;
+        if (set && x == 0) return 0;
 #if STRATA_PATTN_BUILT
-        std::fprintf(stderr, "strata pattn: STRATA_PATTN_SM60=%d: the prompt path's QSA attention on the sm_6x score / "
-                             "value kernels (bit for bit qsa_decode_attn_batch; int8 K/V)\n", x);
+        bool on = x != 0;
+        if (!on) {   // Maxwell 2 (M6000, sm_52): on by default; sm_70 and newer keep the opt-in switch
+            int dev = 0, major = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major == 5)
+                on = true;
+            (void) cudaGetLastError();
+        }
+        if (!on) return 0;
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "strata pattn: %s: the prompt path's QSA attention on the sm_6x score / "
+                                 "value kernels (bit for bit qsa_decode_attn_batch; int8 K/V)\n",
+                         set ? "STRATA_PATTN_SM60=1" : "Maxwell 2 (sm_5x) default");
+        }
         return 1;
 #else
+        if (x == 0) return 0;
         std::fprintf(stderr, "strata pattn: STRATA_PATTN_SM60 is set, but this build has no sm_6x kernels "
                              "(CUDA with STRATA_EXPERIMENTAL_SM60 only); the usual attention runs\n");
         return 0;
@@ -409,7 +425,7 @@ bool sm6x_device() {
         }
         cc[dev] = major;
     }
-    return cc[dev] == 6;
+    return cc[dev] == 6 || cc[dev] == 5;
 }
 
 }  // namespace

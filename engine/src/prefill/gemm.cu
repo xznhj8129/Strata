@@ -1078,9 +1078,30 @@ __global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ in, float* __res
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __uint_as_float((uint32_t) in[i] << 16);
 }
+// Eight values per thread, two float4 stores: the scalar form ran at a fraction of the card's bandwidth and sits
+// in front of every BF16 dense projection of the FP32 path (HC, PLE, router, GDN alpha/beta).
+__global__ void bf16_to_f32_vec_kernel(const uint4* __restrict__ in, float4* __restrict__ out, int64_t n8) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n8) return;
+    const uint4 v = in[i];
+    const uint32_t w0 = v.x, w1 = v.y, w2 = v.z, w3 = v.w;
+    float4 a, b;
+    a.x = __uint_as_float(w0 << 16);          a.y = __uint_as_float(w0 & 0xffff0000u);
+    a.z = __uint_as_float(w1 << 16);          a.w = __uint_as_float(w1 & 0xffff0000u);
+    b.x = __uint_as_float(w2 << 16);          b.y = __uint_as_float(w2 & 0xffff0000u);
+    b.z = __uint_as_float(w3 << 16);          b.w = __uint_as_float(w3 & 0xffff0000u);
+    out[2 * i] = a;
+    out[2 * i + 1] = b;
+}
 void bf16_to_f32(const uint16_t* in, float* out, int64_t n, cudaStream_t st) {
     if (n <= 0) return;
-    bf16_to_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, out, n);
+    if ((n & 7) == 0 && (reinterpret_cast<uintptr_t>(in) & 15) == 0 && (reinterpret_cast<uintptr_t>(out) & 15) == 0) {
+        const int64_t n8 = n / 8;
+        bf16_to_f32_vec_kernel<<<(unsigned) ((n8 + 255) / 256), 256, 0, st>>>(reinterpret_cast<const uint4*>(in),
+                                                                             reinterpret_cast<float4*>(out), n8);
+    } else {
+        bf16_to_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, out, n);
+    }
 }
 #endif
 // The current device's compute capability as 10 * major + minor, per device (a layer split can mix cards); 0: not
@@ -1152,14 +1173,15 @@ void f16_to_f32(const uint16_t* in, float* out, int64_t n, cudaStream_t st) {
 }
 int g_dense_f32 = -1;   // gemm_set_dense_f32 (the parity test: 0 / 1 on any card); -1 = STRATA_DENSE_F32
 bool dense_f32_on() {
-    static const bool env = [] {
+    static const int env = [] {
         const char* v = std::getenv("STRATA_DENSE_F32");
-        return v != nullptr && std::atoi(v) != 0;
+        return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (g_dense_f32 >= 0) return g_dense_f32 != 0;
-    if (!env) return false;
     const int cc = current_cc();
-    return cc >= 60 && cc < 70;
+    if (cc >= 52 && cc < 60) return env < 0 ? true : env != 0;   // Maxwell 2 (M6000): on by default; =0 turns it off
+    if (cc >= 60 && cc < 70) return env > 0;                     // Pascal: opt-in as before
+    return false;                                                // sm_70 and newer: unchanged
 }
 // The smallest T taken for a weight of N rows and K columns (0: never): the measured shapes only - the 2560-column
 // qkv (10240 rows), query (12288) and gate (6144) projections and the 2560-row output projections (6144 and 4096
@@ -1170,6 +1192,12 @@ int64_t dense_f32_min_t(int64_t N, int64_t K) {
     if (K == 2560 && (N == 10240 || N == 12288)) return 256;
     if (K == 2560 && N == 6144) return 512;
     if (N == 2560 && (K == 6144 || K == 4096)) return 4096;
+    // Qwen4 q4_lite dense projections (K 2048 / 4096), measured on a Quadro M6000 (sm_52, cuBLAS 12.9):
+    // the FP32 route including both widenings is faster from these T (N 8192: 0.74-0.94 of the FP16 call at
+    // T 3891-8192; N 4096: 0.75-0.93 from 3072; N 2048, K 4096: 0.83-0.92 at 5500-6500 and 8192).
+    if (K == 2048 && N == 8192) return 1024;
+    if (K == 2048 && N == 4096) return 2048;
+    if (K == 4096 && N == 2048) return 5000;
     return 0;
 }
 #endif

@@ -344,7 +344,36 @@ bool ple_copy_stream_on() {
 }
 }  // namespace
 namespace strata::prefill {
+// STRATA_PF_BATCH (CUDA, below sm_70): gemm.cu's batched FP16 expert products; the pointer arrays stay on the device.
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+void strata_pf_batch_f16(int64_t M, int64_t T, int64_t K, const void* const* A, const void* const* B,
+                         void* const* C, int batch, void* stream);
+void strata_pf_batch_pad_f16(const uint16_t* src, const int32_t* meta, int count, int64_t P, int64_t K,
+                             uint16_t* dst, void* stream);
+void strata_pf_batch_scatter_f32(const float* src, const int32_t* meta, int count, int64_t P, int64_t N,
+                                 float* dst, void* stream);
+#endif
 namespace {
+
+// STRATA_PF_BATCH=1: the prompt path's expert FP16 products in cublasGemmBatchedEx calls, only below sm_70.
+bool pf_batch_on() {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_PF_BATCH");
+        if (e == nullptr || e[0] != '1') return false;
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return major < 7;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 
 // Only CUDA builds can select the Blackwell MXFP8 expert path.
 inline bool fp8_mxf_prefill_wanted(int gu, int down) {
@@ -1855,6 +1884,14 @@ struct Prefill::Impl {
     size_t grp_n = 0, grp_tk = 0;        // int32s allocated; T_max * K (the offset of slot, and of src past it)
     uint16_t* dq_gu[DQ] = {};
     uint16_t* dq_d[DQ] = {};
+    // STRATA_PF_BATCH (below sm_70): unpacked FP16 expert weights, padded activations, padded down input and padded
+    // products of the batch being run, and one upload per chunk: {meta {row offset, rows}, A/B/C of gate/up and of
+    // down} (bat_up, bytes); capacities are in elements (bytes for bat_up)
+    uint16_t* bat_w = nullptr; size_t bat_w_n = 0;
+    uint16_t* bat_x = nullptr; size_t bat_x_n = 0;
+    uint16_t* bat_h = nullptr; size_t bat_h_n = 0;
+    float* bat_y = nullptr; size_t bat_y_n = 0;
+    uint8_t* bat_up = nullptr; size_t bat_up_n = 0;
     // Few-row experts on the FP16 path (fewrows.hpp, STRATA_PF_FEWROWS): fr_xq: the layer's T rows as q8_1 (the grouped
     // kernels' activations); fr_rec: one plan record per expert position of the layer; fr_scr: the grouped kernels' scratch.
     void* fr_xq = nullptr;
@@ -2109,6 +2146,11 @@ void Prefill::release() {
     if (impl_->fr_rec) cudaFree(impl_->fr_rec);
     if (impl_->fr_scr) cudaFree(impl_->fr_scr);
     if (impl_->i8_rec) cudaFree(impl_->i8_rec);
+    if (impl_->bat_w) cudaFree(impl_->bat_w);
+    if (impl_->bat_x) cudaFree(impl_->bat_x);
+    if (impl_->bat_h) cudaFree(impl_->bat_h);
+    if (impl_->bat_y) cudaFree(impl_->bat_y);
+    if (impl_->bat_up) cudaFree(impl_->bat_up);
     if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
     if (impl_->ple_copy) (void) cudaStreamDestroy(impl_->ple_copy);
     if (impl_->ple_raw_free) (void) cudaEventDestroy(impl_->ple_raw_free);
@@ -9127,6 +9169,129 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             return true;
                         };
+#endif
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        // STRATA_PF_BATCH=1 (below sm_70): the layer's experts through cublasGemmBatchedEx, one bucket
+                        // per padded row count (a multiple of 64), each bucket's weights unpacked to FP16 together.
+                        // Experts over 1024 tokens stay single; the rest takes the plain FP16 path as before.
+                        bool batch_l = pf_batch_on() && lay.native && !use_mmq && !fz_staged && !i8_l
+#if defined(STRATA_HAVE_Q4S)
+                                       && !q4s_l
+#endif
+                                       && !ws_layer && !fused_l && !had_gu && !had_d && !fr_env &&
+                                       !lay.fmt[(size_t) l].tail_off && rows_cpu == 0 && order_peer.empty() &&
+                                       m.pp == nullptr && m.cache != nullptr && m.host_res != nullptr && !order.empty();
+                        if (batch_l)
+                            for (int32_t e : order)
+                                if (m.host_res[(size_t) l * m.g->n_expert + e] < 0) { batch_l = false; break; }
+                        if (batch_l) {
+                            const auto& f = lay.fmt[(size_t) l];
+                            const int64_t WGU = (int64_t) kFF2 * N, WD = (int64_t) N * kFF;
+                            const int64_t kMaxC = std::max<int64_t>(1, (int64_t) ((1ull << 30) / ((uint64_t) WGU * 2)));   // <= 1 GiB of weights
+                            std::map<int32_t, std::vector<size_t>> buckets;
+                            std::vector<size_t> singles;
+                            for (size_t j = 0; j < order.size(); ++j) {
+                                const int64_t ne = m.cnt[(size_t) order[j]];
+                                if (ne <= 0) continue;
+                                if (ne > 1024) singles.push_back(j);
+                                else buckets[(int32_t) (((ne + 63) / 64) * 64)].push_back(j);
+                            }
+                            size_t need_w = 0, need_x = 0, need_h = 0, need_y = 0, need_u = 0;
+                            for (const auto& kv : buckets) {
+                                const int64_t P = kv.first;
+                                const size_t c = kv.second.size();
+                                for (size_t s0 = 0; s0 < c; s0 += (size_t) kMaxC) {
+                                    const size_t cn = std::min<size_t>((size_t) kMaxC, c - s0);
+                                    need_w = std::max(need_w, cn * (size_t) WGU);
+                                    need_x = std::max(need_x, cn * (size_t) P * (size_t) N);
+                                    need_h = std::max(need_h, cn * (size_t) P * (size_t) kFF);
+                                    need_y = std::max(need_y, cn * (size_t) P * (size_t) std::max<int64_t>(N, kFF2));
+                                    need_u = std::max(need_u, cn * 7 * sizeof(uintptr_t));
+                                }
+                            }
+                            auto grow = [&](void** p, size_t* cap, size_t bytes) -> bool {
+                                if (*cap >= bytes) return true;
+                                if (*p) { (void) cudaStreamSynchronize(m.cs); cudaFree(*p); *p = nullptr; *cap = 0; }
+                                if (cudaMalloc(p, bytes) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+                                *cap = bytes;
+                                return true;
+                            };
+                            if (!grow((void**) &m.bat_w, &m.bat_w_n, need_w * sizeof(uint16_t)) ||
+                                !grow((void**) &m.bat_x, &m.bat_x_n, need_x * sizeof(uint16_t)) ||
+                                !grow((void**) &m.bat_h, &m.bat_h_n, need_h * sizeof(uint16_t)) ||
+                                !grow((void**) &m.bat_y, &m.bat_y_n, need_y * sizeof(float)) ||
+                                !grow((void**) &m.bat_up, &m.bat_up_n, need_u)) {
+                                err = "prefill: STRATA_PF_BATCH: no VRAM for the expert batch buffers";
+                                return false;
+                            }
+                            stats_.experts_resident += (int64_t) order.size();
+                            for (size_t j : singles) {   // over 1024 tokens: the single product as before
+                                const int32_t e = order[j];
+                                const int32_t cslot = m.host_res[(size_t) l * m.g->n_expert + e];
+                                if (!compute(j, m.cache->device_slot(cslot), -1, cslot)) return false;
+                            }
+                            std::vector<uint8_t> hup;
+                            std::vector<const uint8_t*> blobs;
+                            for (const auto& kv : buckets) {
+                                const int32_t P = kv.first;
+                                const std::vector<size_t>& js = kv.second;
+                                for (size_t s0 = 0; s0 < js.size(); s0 += (size_t) kMaxC) {
+                                    const size_t cn = std::min<size_t>((size_t) kMaxC, js.size() - s0);
+                                    const size_t wo = cn * sizeof(uintptr_t);   // one pointer array, and the meta block
+                                    hup.resize(cn * 7 * sizeof(uintptr_t));
+                                    blobs.resize(cn);
+                                    auto put_i32 = [&](size_t i, int32_t v) { std::memcpy(hup.data() + i * sizeof(int32_t), &v, sizeof(v)); };
+                                    auto put_ptr = [&](size_t base, size_t i, const void* p) {
+                                        const uintptr_t u = (uintptr_t) p;
+                                        std::memcpy(hup.data() + (base + i) * sizeof(uintptr_t), &u, sizeof(u));
+                                    };
+                                    pt.mark(kPfDequant, cs);
+                                    for (size_t i = 0; i < cn; ++i) {
+                                        const int32_t e = order[js[s0 + i]];
+                                        const int32_t cslot = m.host_res[(size_t) l * m.g->n_expert + e];
+                                        blobs[i] = m.cache->device_slot(cslot);
+                                        put_i32(2 * i, m.off[(size_t) e]);
+                                        put_i32(2 * i + 1, m.cnt[(size_t) e]);
+                                        strata::kernels::iq_dequant_gu_f16(f.gu_type, blobs[i], blobs[i] + f.up_off, f.n_ff,
+                                                                           f.n_embd, m.bat_w + (size_t) i * (size_t) WGU,
+                                                                           m.cs, nullptr);
+                                        put_ptr(cn, i, m.bat_w + (size_t) i * (size_t) WGU);
+                                        put_ptr(2 * cn, i, m.bat_x + (size_t) i * (size_t) P * N);
+                                        put_ptr(3 * cn, i, m.bat_y + (size_t) i * (size_t) P * kFF2);
+                                        put_ptr(4 * cn, i, m.bat_w + (size_t) i * (size_t) WD);
+                                        put_ptr(5 * cn, i, m.bat_h + (size_t) i * (size_t) P * kFF);
+                                        put_ptr(6 * cn, i, m.bat_y + (size_t) i * (size_t) P * N);
+                                    }
+                                    if (m.up_ring.h2d(m.bat_up, hup.data(), (size_t) cn * 7 * sizeof(uintptr_t), m.cs) != cudaSuccess) {
+                                        err = "prefill: STRATA_PF_BATCH: the batch tables' upload failed";
+                                        return false;
+                                    }
+                                    const int32_t* dmeta = (const int32_t*) m.bat_up;
+                                    const uint8_t* up = m.bat_up + wo;
+                                    strata_pf_batch_pad_f16(m.Xs, dmeta, (int) cn, P, N, m.bat_x, (void*) m.cs);
+                                    pt.mark(kPfGemmGU, cs);
+                                    strata_pf_batch_f16(kFF2, P, N, (const void* const*) up, (const void* const*) (up + wo),
+                                                        (void* const*) (up + 2 * wo), (int) cn, (void*) m.cs);
+                                    // SwiGLU into its own padded buffer (the H rows past ne stay zero)
+                                    (void) cudaMemsetAsync(m.bat_h, 0, cn * (size_t) P * (size_t) kFF * sizeof(uint16_t), m.cs);
+                                    for (size_t i = 0; i < cn; ++i) {
+                                        const int64_t ne = m.cnt[(size_t) order[js[s0 + i]]];
+                                        swiglu_interleaved(m.bat_y + (size_t) i * (size_t) P * kFF2,
+                                                           m.bat_h + (size_t) i * (size_t) P * kFF, ne, m.cs);
+                                    }
+                                    pt.mark(kPfDequant, cs);
+                                    for (size_t i = 0; i < cn; ++i)
+                                        strata::kernels::iq_dequant_f16(f.d_type, blobs[i] + f.down_off,
+                                                                        f.n_embd * f.n_ff,
+                                                                        m.bat_w + (size_t) i * (size_t) WD, m.cs, nullptr);
+                                    pt.mark(kPfGemmD, cs);
+                                    strata_pf_batch_f16(N, P, kFF, (const void* const*) (up + 3 * wo),
+                                                        (const void* const*) (up + 4 * wo),
+                                                        (void* const*) (up + 5 * wo), (int) cn, (void*) m.cs);
+                                    strata_pf_batch_scatter_f32(m.bat_y, dmeta, (int) cn, P, N, m.Dm, (void*) m.cs);
+                                }
+                            }
+                        } else
 #endif
                         if (ws_layer) {
                             // STRATA_MMQ_WS: the layer's gate/up in one launch, H of all its rows in one pass, its down
